@@ -1,0 +1,97 @@
+name: Release
+
+# Publishes the GitHub release for a v* tag. HACS installs this integration
+# from the tagged source, so no file is attached to the release.
+#
+# Two jobs, so the token that can write releases never sits next to a
+# checkout of the code: `verify` checks out the tag read-only and verifies
+# it; `publish` only creates the release.
+# Releases are immutable and are only made from tags on main. A bad release
+# is fixed by tagging a new version.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.vars.outputs.tag }}
+    steps:
+      - name: Determine tag
+        id: vars
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          if ! [[ "$TAG" == v* && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "Tag $TAG is not a vYYYY.M.D[.N] version" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      # Fully qualified ref: an unqualified name would resolve a branch of
+      # the same name before the tag.
+      - name: Checkout tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: refs/tags/${{ steps.vars.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify the tag
+        env:
+          TAG: ${{ steps.vars.outputs.tag }}
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          tagged=$(git rev-parse "refs/tags/${TAG}^{commit}")
+          pushed=$(git rev-parse "${GITHUB_SHA}^{commit}")
+          if [[ "$head" != "$tagged" || "$head" != "$pushed" ]]; then
+            echo "Checked out $head, but $TAG is $tagged and the push was $pushed" >&2
+            exit 1
+          fi
+          # Only commits already on main are released. The checkout is
+          # shallow; unshallow while fetching main so the ancestry walk
+          # never stops at a missing parent.
+          git fetch --no-tags --unshallow origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$head" origin/main; then
+            echo "$TAG ($head) is not on main" >&2
+            exit 1
+          fi
+
+  publish:
+    name: Publish release
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # Created as a draft, then published. A release that already exists
+      # (one created by hand with its notes) is reused. Nothing is attached
+      # and nothing is ever replaced.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "Release $TAG already exists; reusing it"
+          else
+            gh release create "$TAG" --verify-tag --draft --generate-notes \
+              --title "Sonos Music $TAG"
+          fi
+          gh release edit "$TAG" --draft=false
