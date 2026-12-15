@@ -59,7 +59,9 @@ Sonos addresses a linked music account with two values, and playback needs both:
 | Account serial number (`sn`) | `sn=` in the address of a Sonos favorite | the playback address |
 | Account id | between `Svc40967-` and `-Token` in a favorite's metadata | the metadata that makes the speaker show title, artist, duration and artwork |
 
-Both differ per household, so the integration does not guess them. During setup, and again every time you open the entry's **Configure** dialog, it reads the speaker's Sonos favorites and takes both values from any favorite that points at SoundCloud (`sid=160`). To make sure there is one, save any SoundCloud track to My Sonos in the Sonos app.
+Both differ per household, so the integration does not guess them. During setup, and again every time you open the entry's **Configure** dialog, it reads the speaker's Sonos favorites and takes both values from a favorite that points at SoundCloud (`sid=160`). To make sure there is one, save any SoundCloud track to My Sonos in the Sonos app.
+
+If SoundCloud was removed and added again in the Sonos app, favorites saved before that still carry the old values, and those no longer play. Sonos gives a new link a higher `sn`, so when favorites disagree the integration takes the highest `sn` and the account id from a favorite with that same `sn`. The two values always come from the same link; if no favorite of the newest link carries an account id, the account id stays empty instead of being borrowed from an old one. After linking SoundCloud again, save a SoundCloud track to My Sonos and open **Configure** once so the new values are read.
 
 If no SoundCloud favorite exists:
 
@@ -95,7 +97,7 @@ Search and browse return items in one shape:
 }
 ```
 
-- `id`: `track:<id>`, `playlist:<id>` or `user:<id>` (SoundCloud's numeric ids), or one of the fixed folders `likes`, `playlists`, `followings`. Pass it to `browse` (when `can_browse`) or `play` (when `can_play`).
+- `id`: `track:<id>`, `playlist:<id>` or `user:<id>` (SoundCloud's numeric ids), one of the fixed folders `likes`, `playlists`, `followings`, or a user's playlists folder `user:<id>:playlists`. Pass it to `browse` (when `can_browse`) or `play` (when `can_play`).
 - `artist`: for a track, its artist metadata when the uploader filled it in, otherwise the uploader's name. For a playlist, its owner. `null` for users and folders.
 - `album_art_uri`: SoundCloud's artwork in the 500 by 500 size. A track without artwork gets its uploader's avatar. `null` when there is none.
 - `duration`: seconds, or `null`.
@@ -181,7 +183,10 @@ Request (`item_id` defaults to `root`; `limit` and `next_href` as in search):
 | `playlists` | your playlists |
 | `followings` | users you follow |
 | `playlist:<id>` | the tracks of a playlist |
-| `user:<id>` | the tracks a user uploaded |
+| `user:<id>` | a `Playlists` folder (`user:<id>:playlists`), then the tracks the user uploaded |
+| `user:<id>:playlists` | the public playlists of a user |
+
+**Browsing a user.** Many SoundCloud profiles show only reposts and playlists: the user uploaded nothing, so their list of tracks is empty. SoundCloud's API has no list of a user's reposts. So that such a user is not an empty view, the first page of `user:<id>` starts with one item of `item_type` `container`, titled `Playlists`, with the id `user:<id>:playlists`; browse it to get the user's playlists (items of type `playlist`, which can be played and browsed). The folder is left out when SoundCloud says the user has no public playlists, and it is not repeated on later pages. It comes on top of `limit`, so the first page can hold `limit` + 1 items. A user with no uploads and no playlists is an empty list.
 
 Response:
 
@@ -211,7 +216,7 @@ Request:
 - `entity_id`: a media player of the Sonos integration. The item goes to the queue of that speaker's group (the command is sent to the group coordinator).
 - `item_id`: `track:<id>` or `playlist:<id>`.
 - `mode` (default `play_now`):
-  - `play_now`: insert after the current track and start playing it. The rest of the queue stays.
+  - `play_now`: insert after the current track and start playing it. The rest of the queue stays. This is what "Play Now" does in the Sonos app, and it is intended: the queue is not replaced or cleared, and when the new track ends the speaker carries on with what was queued after it.
   - `play_next`: insert after the current track without interrupting.
   - `add_to_queue`: append to the end of the queue.
 
@@ -231,7 +236,7 @@ Response:
 }
 ```
 
-- `queue_position`: 1-based position of the first track that was added.
+- `queue_position`: 1-based position in the queue of the first track that was added. It is what the speaker answered when the track was added, not a calculation. With shuffle on, a speaker was seen to answer with a number that is not where the track is in the queue, so in that case the integration reads the queue before and after and reports where the track really is. (With shuffle on, `add_to_queue` does not necessarily put the track last, and the queue is listed in the order the speaker gives it.)
 - `queued`: how many tracks were added.
 - `skipped`: tracks of a playlist left out, because they are not playable or the speaker refused them.
 - `truncated`: `true` when a playlist had more than 200 tracks.
@@ -270,7 +275,10 @@ Covered by unit tests with a mocked speaker and a mocked SoundCloud API, but not
 - Whether the API accepts the requests as sent (`linked_partitioning`, `access`, and `limit` on a playlist's tracks) and identifies objects by `urn` as its specification says.
 - Adding a track to the queue (`AddURIToQueue`) with the address and metadata that were proven with `SetAVTransportURI`, in all three play modes.
 - Playing a playlist track by track, including its speed.
-- Finding `sn` and the account id from the favorites on the speaker.
+- Finding `sn` and the account id from the favorites on the speaker when an old link left favorites behind: the newest pair must be the one shown under **Configure**.
+- `queue_position` with shuffle on, in all three play modes, against the queue as the Sonos app shows it. For the record, note the speaker's raw `FirstTrackNumberEnqueued` (debug log) next to it.
+- `play_now` and `play_next` with shuffle on while the current track is far from the top of the queue: the new track must be the next one played.
+- Browsing a followed user who has only reposts and playlists: a `Playlists` folder that opens.
 - Whether a track the API calls `playable` always plays through the Sonos-linked account, and the other way around.
 
 ## Diagnostics

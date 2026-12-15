@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import call
+from unittest.mock import PropertyMock, call
 
 import aiohttp
 import pytest
@@ -664,11 +664,11 @@ async def test_browse_root_by_default(
             TRACK_ITEM,
         ),
         (
-            "user:42",
-            "/users/soundcloud:users:42/tracks",
-            [api_track(111)],
-            {"access": "playable,preview,blocked"},
-            TRACK_ITEM,
+            "user:42:playlists",
+            "/users/soundcloud:users:42/playlists",
+            [API_PLAYLIST],
+            {"show_tracks": "false"},
+            PLAYLIST_ITEM,
         ),
     ],
 )
@@ -729,8 +729,125 @@ async def test_browse_next_page(hass, hass_ws_client, loaded_entry, aioclient_mo
     assert str(aioclient_mock.mock_calls[0][1]) == href
 
 
+USER_PLAYLISTS_FOLDER = {
+    "id": "user:42:playlists",
+    "title": "Playlists",
+    "artist": None,
+    "album_art_uri": None,
+    "duration": None,
+    "item_type": "container",
+    "can_play": False,
+    "can_browse": True,
+    "permalink_url": None,
+    "reason": None,
+}
+
+
 @pytest.mark.parametrize(
-    "item_id", ["track:111", "album:1", "playlist:abc", "playlist:9/../../me", ""]
+    ("tracks", "user", "expected"),
+    [
+        # Uploads and playlists: the folder comes first.
+        ([api_track(111)], {"playlist_count": 2}, [USER_PLAYLISTS_FOLDER, TRACK_ITEM]),
+        # A profile of reposts and playlists only: no tracks, not empty.
+        ([], {"playlist_count": 2}, [USER_PLAYLISTS_FOLDER]),
+        # No playlists: just the tracks.
+        ([api_track(111)], {"playlist_count": 0}, [TRACK_ITEM]),
+        # Nothing at all is an empty list, not an error.
+        ([], {"playlist_count": 0}, []),
+        # No count in the answer: offer the folder rather than hide playlists.
+        ([], {}, [USER_PLAYLISTS_FOLDER]),
+    ],
+)
+async def test_browse_user_lists_playlists_folder_and_tracks(
+    hass, hass_ws_client, loaded_entry, aioclient_mock, tracks, user, expected
+):
+    """A user is a folder of their playlists followed by their uploads."""
+    href = f"{API}/users/soundcloud:users:42/tracks?cursor=next"
+    aioclient_mock.get(
+        f"{API}/users/soundcloud:users:42/tracks",
+        json={"collection": tracks, "next_href": href},
+    )
+    aioclient_mock.get(
+        f"{API}/users/soundcloud:users:42",
+        json={"urn": "soundcloud:users:42", "username": "Artist A", **user},
+    )
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "browse",
+        entry_id=loaded_entry.entry_id,
+        item_id="user:42",
+        limit=25,
+    )
+    assert response["success"], response
+    assert response["result"] == {
+        "item_id": "user:42",
+        "count": len(expected),
+        "items": expected,
+        "next_href": href,
+    }
+    assert _requests(aioclient_mock) == [
+        (
+            "GET",
+            f"{API}/users/soundcloud:users:42/tracks",
+            {
+                "access": "playable,preview,blocked",
+                "limit": "25",
+                "linked_partitioning": "true",
+            },
+            f"OAuth {ACCESS_TOKEN}",
+        ),
+        ("GET", f"{API}/users/soundcloud:users:42", {}, f"OAuth {ACCESS_TOKEN}"),
+    ]
+
+
+async def test_browse_user_next_page_is_tracks_only(
+    hass, hass_ws_client, loaded_entry, aioclient_mock
+):
+    """Later pages of a user carry tracks; the folder is on the first only."""
+    href = f"{API}/users/soundcloud:users:42/tracks?cursor=next"
+    aioclient_mock.get(
+        f"{API}/users/soundcloud:users:42/tracks",
+        json={"collection": [api_track(111)]},
+    )
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "browse",
+        entry_id=loaded_entry.entry_id,
+        item_id="user:42",
+        next_href=href,
+    )
+    assert response["result"]["items"] == [TRACK_ITEM]
+    assert [str(request[1]) for request in aioclient_mock.mock_calls] == [href]
+
+
+async def test_browse_user_error(hass, hass_ws_client, loaded_entry, aioclient_mock):
+    """An unknown user is a service error, not an empty list."""
+    aioclient_mock.get(f"{API}/users/soundcloud:users:42/tracks", status=404, json={})
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "browse",
+        entry_id=loaded_entry.entry_id,
+        item_id="user:42",
+    )
+    assert response["error"]["code"] == "service_error"
+
+
+@pytest.mark.parametrize(
+    "item_id",
+    [
+        "track:111",
+        "album:1",
+        "playlist:abc",
+        "playlist:9/../../me",
+        "",
+        "user:42:tracks",
+        "user:abc:playlists",
+        "playlist:9:playlists",
+        "user:42:playlists/../../me",
+    ],
 )
 async def test_browse_unknown_item(
     hass, hass_ws_client, loaded_entry, aioclient_mock, item_id
@@ -1235,6 +1352,168 @@ async def test_play_playlist_skips_tracks_the_speaker_refuses(
     ]
     # Track 3 takes the slot track 2 did not get.
     assert positions == [4, 5, 5]
+
+
+@pytest.mark.parametrize("mode", ["play_now", "play_next", "add_to_queue"])
+async def test_play_reports_the_speakers_position_not_a_computed_one(
+    hass, hass_ws_client, loaded_entry, aioclient_mock, sonos_player, coordinator, mode
+):
+    """queue_position is FirstTrackNumberEnqueued, whatever was asked for."""
+    coordinator.lands_at = coordinator.reports = 6
+    aioclient_mock.get(f"{API}/tracks/soundcloud:tracks:111", json=api_track(111))
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "play",
+        entry_id=loaded_entry.entry_id,
+        entity_id=PLAYER_ENTITY_ID,
+        item_id="track:111",
+        mode=mode,
+    )
+    assert response["result"]["queue_position"] == 6
+    if mode == "play_now":
+        coordinator.play_from_queue.assert_called_once_with(5)
+    # Without shuffle the speaker's answer is taken as it is.
+    coordinator.get_queue.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "position", "as_next", "reports", "lands_at", "plays_index"),
+    [
+        # The house test: appended with shuffle on, the speaker answered 2
+        # and the track was somewhere else in the queue.
+        ("add_to_queue", 0, False, 2, 8, None),
+        # The speaker's answer and the queue agree.
+        ("add_to_queue", 0, False, 11, 11, None),
+        ("play_next", 4, True, 4, 4, None),
+        ("play_now", 4, True, 4, 4, 3),
+        # They disagree: report the queue, start what the speaker named.
+        ("play_next", 4, True, 4, 9, None),
+        ("play_now", 4, True, 4, 9, 3),
+        ("play_now", 4, True, 2, 1, 1),
+    ],
+)
+async def test_play_with_shuffle_on_reports_where_the_track_is(
+    hass,
+    hass_ws_client,
+    loaded_entry,
+    aioclient_mock,
+    sonos_player,
+    speaker,
+    coordinator,
+    monkeypatch,
+    mode,
+    position,
+    as_next,
+    reports,
+    lands_at,
+    plays_index,
+):
+    """With shuffle on, queue_position is checked against the queue itself."""
+    # Small pages, so the ten track queue is read in several requests.
+    monkeypatch.setattr("custom_components.sonos_music.client.QUEUE_PAGE_SIZE", 4)
+    coordinator.shuffle = True
+    coordinator.reports = reports
+    coordinator.lands_at = lands_at
+    aioclient_mock.get(f"{API}/tracks/soundcloud:tracks:111", json=api_track(111))
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "play",
+        entry_id=loaded_entry.entry_id,
+        entity_id=PLAYER_ENTITY_ID,
+        item_id="track:111",
+        mode=mode,
+    )
+    assert response["success"], response
+    assert response["result"]["queue_position"] == lands_at
+    assert coordinator.queue[lands_at - 1] == track_uri(111)
+    assert len(coordinator.queue) == 11
+
+    # Insert after the current track (3 of 10) and ask to be played next.
+    assert coordinator.avTransport.AddURIToQueue.call_args_list == [
+        enqueue_call(111, position, as_next=as_next)
+    ]
+    if plays_index is None:
+        coordinator.play_from_queue.assert_not_called()
+    else:
+        coordinator.play_from_queue.assert_called_once_with(plays_index)
+    # The queue was read whole before and after: 3 pages, then 3 pages.
+    assert [
+        (queue_call.kwargs["start"], queue_call.kwargs["max_items"])
+        for queue_call in coordinator.get_queue.call_args_list
+    ] == [(0, 4), (4, 4), (8, 4), (0, 4), (4, 4), (8, 4)]
+    assert _volume_calls(speaker, coordinator) == []
+    assert not any(coordinator.on_event_loop)
+
+
+async def test_play_with_shuffle_on_and_unreadable_queue(
+    hass, hass_ws_client, loaded_entry, aioclient_mock, sonos_player, coordinator
+):
+    """A queue that cannot be read leaves the speaker's answer in place."""
+    coordinator.shuffle = True
+    coordinator.get_queue.side_effect = OSError("no queue")
+    aioclient_mock.get(f"{API}/tracks/soundcloud:tracks:111", json=api_track(111))
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "play",
+        entry_id=loaded_entry.entry_id,
+        entity_id=PLAYER_ENTITY_ID,
+        item_id="track:111",
+        mode="add_to_queue",
+    )
+    assert response["result"]["queue_position"] == 11
+    assert response["result"]["queued"] == 1
+
+
+async def test_play_with_unreadable_play_mode(
+    hass, hass_ws_client, loaded_entry, aioclient_mock, sonos_player, coordinator
+):
+    """A speaker that does not tell its play mode still plays."""
+    type(coordinator).shuffle = PropertyMock(side_effect=KeyError("PlayMode"))
+    aioclient_mock.get(f"{API}/tracks/soundcloud:tracks:111", json=api_track(111))
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "play",
+        entry_id=loaded_entry.entry_id,
+        entity_id=PLAYER_ENTITY_ID,
+        item_id="track:111",
+    )
+    assert response["result"]["queue_position"] == 4
+    coordinator.get_queue.assert_not_called()
+
+
+async def test_play_playlist_with_shuffle_on(
+    hass, hass_ws_client, loaded_entry, aioclient_mock, sonos_player, coordinator
+):
+    """Only the first track of a playlist is looked up in the queue."""
+    coordinator.shuffle = True
+    aioclient_mock.get(
+        f"{API}/playlists/soundcloud:playlists:9/tracks",
+        json={"collection": [api_track(1), api_track(2), api_track(3)]},
+    )
+
+    def lands(args, **kwargs):
+        # The first track goes to slot 8 though the speaker answers 2.
+        first = not coordinator.avTransport.AddURIToQueue.call_count > 1
+        coordinator.queue.insert(7 if first else 10, dict(args)["EnqueuedURI"])
+        return {"FirstTrackNumberEnqueued": "2" if first else "12"}
+
+    coordinator.avTransport.AddURIToQueue.side_effect = lands
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "play",
+        entry_id=loaded_entry.entry_id,
+        entity_id=PLAYER_ENTITY_ID,
+        item_id="playlist:9",
+        mode="add_to_queue",
+    )
+    assert response["result"]["queue_position"] == 8
+    assert response["result"]["queued"] == 3
+    assert coordinator.get_queue.call_count == 2
 
 
 async def test_play_position_is_clamped_to_queue(

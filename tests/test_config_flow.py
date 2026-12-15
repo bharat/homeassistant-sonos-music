@@ -38,6 +38,7 @@ from .conftest import (
     SPOTIFY_FAVORITE,
     USER_ID,
     USERNAME,
+    favorite_xml,
     set_favorites,
 )
 
@@ -206,6 +207,41 @@ async def test_no_soundcloud_favorite_falls_back(
     assert result["options"] == {CONF_SN: 25, CONF_ACCOUNT_ID: "1a2b3c4d"}
     assert result["data"][CONF_DISCOVERED_SN] is None
     assert result["data"][CONF_DISCOVERED_ACCOUNT_ID] is None
+
+
+async def test_conflicting_favorites_take_the_newest_link(
+    hass, hass_client_no_auth, aioclient_mock, device
+):
+    """A favorite from a replaced link does not win over the current one."""
+    stale, current = (
+        favorite_xml(
+            number,
+            f"Favorite {number}",
+            "x-sonosapi-hls-static:track-%3esoundcloud%3atracks%3a555"
+            f"?sid=160&flags=8232&sn={sn}",
+            f"SA_RINCON40967_X_#Svc40967-{account_id}-Token",
+        )
+        for number, sn, account_id in ((2, 4, "0a0b0c0d"), (3, 12, "9f8e7d6c"))
+    )
+    set_favorites(device, SPOTIFY_FAVORITE, stale, current)
+    result = await _to_speaker_step(hass, hass_client_no_auth, aioclient_mock)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: HOST}
+    )
+    assert result["description_placeholders"] == {
+        "discovered_sn": "12",
+        "discovered_account_id": "9f8e7d6c",
+    }
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SN: 12, CONF_ACCOUNT_ID: "9f8e7d6c"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["data"][CONF_DISCOVERED_SN] == 12
+    assert result["data"][CONF_DISCOVERED_ACCOUNT_ID] == "9f8e7d6c"
+    await hass.async_block_till_done()
+    data = hass.config_entries.async_entries(DOMAIN)[0].runtime_data
+    assert (data.sn, data.sn_source) == (12, "discovered")
+    assert (data.account_id, data.account_id_source) == ("9f8e7d6c", "discovered")
 
 
 async def test_favorites_unreadable_falls_back(
