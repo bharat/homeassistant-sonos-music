@@ -4,31 +4,33 @@ This is the canonical agent guide for `bharat/homeassistant-sonos-music`. New Cl
 
 ## What this is
 
-A Home Assistant custom integration (domain `sonos_music`) that lets Lovelace cards search, browse and play a Sonos music service (SoundCloud first) on a Sonos player. It uses soco's music service (SMAPI) support and exposes four WebSocket commands. No entities, no UI beyond the config flow. Installed through HACS.
+A Home Assistant custom integration (domain `sonos_music`) that lets Lovelace cards search and browse SoundCloud and play the results on a Sonos player. Search and library come from SoundCloud's public API (OAuth 2.1 with PKCE through Application Credentials). Playback builds a track URI and DIDL metadata and hands them to the speaker with soco; the speaker streams through the SoundCloud account linked in the Sonos app. It exposes four WebSocket commands. No entities, no UI beyond the config flow. Installed through HACS.
 
 ## Layout
 
 ```
 .
 ├── AGENTS.md                   # This guide
-├── ARCHITECTURE.md             # Design and data flow
+├── ARCHITECTURE.md             # Design, data flow, the exact URI and DIDL
 ├── CONTRIBUTING.md             # Standard fork/PR flow
-├── README.md                   # User-facing install, link step, WebSocket API
+├── README.md                   # User-facing setup, WebSocket API, limits
 │
 ├── custom_components/sonos_music/
-│   ├── __init__.py             # async_setup (WS commands), async_setup_entry (client)
+│   ├── __init__.py             # async_setup (WS commands), async_setup_entry (OAuth2 session), runtime data
 │   ├── manifest.json           # version is "0.0.0" sentinel, see Releases section
-│   ├── config_flow.py          # speaker, service, link steps + options flow (sn)
-│   ├── token_store.py          # soco TokenStoreBase backed by HA's Store
-│   ├── client.py               # ALL blocking soco calls (executor only)
+│   ├── application_credentials.py  # SoundCloud OAuth2 implementation with PKCE
+│   ├── config_flow.py          # OAuth2 flow, speaker and account steps, reauth, options flow
+│   ├── api.py                  # Async SoundCloud API client and item mapping (aiohttp)
+│   ├── metadata.py             # Pure builders for the playback URI and DIDL
+│   ├── client.py               # ALL blocking soco calls (executor only): discovery, enqueue
 │   ├── player.py               # media_player entity -> soco speaker
 │   ├── websocket.py            # sonos_music/info, search, browse, play
 │   ├── diagnostics.py          # Redacted diagnostics
-│   ├── const.py                # DOMAIN, CONF_* keys, defaults, error codes
+│   ├── const.py                # DOMAIN, CONF_* keys, Sonos service numbers, error codes
 │   ├── strings.json            # Config + options flow strings
 │   └── translations/en.json    # English translations (same content)
 │
-├── tests/                      # pytest suite; soco mocked at the speaker and SOAP seams
+├── tests/                      # pytest suite; the speaker and SoundCloud HTTP are mocked
 │
 ├── config/
 │   └── configuration.yaml      # Minimal dev HA config (no default_config)
@@ -68,17 +70,23 @@ pre-commit run --all-files                          # Same hooks CI runs
 - **Tags use CalVer** (`v<YYYY>.<M>.<DD>`), matching the fleet-wide HA-integration convention.
 - **PRs only.** Never push to `main`. Branch, PR, green CI, merge.
 - **Ruff runs with `select = ["ALL"]`** (a handful disabled in `.ruff.toml`). New code is expected to pass cleanly; keep full type hints and docstrings.
-- **soco is blocking. Keep it in `client.py`** and call it only through `hass.async_add_executor_job`. The tests assert that soco calls do not run on the event loop.
+- **soco is blocking. Keep it in `client.py`** and call it only through `hass.async_add_executor_job`. The tests assert that soco calls do not run on the event loop. SoundCloud calls are async (aiohttp through `async_get_clientsession`); do not add an HTTP library.
 - **soco follows Home Assistant.** `manifest.json` requires `soco>=` the version the Sonos integration pins in the minimum Home Assistant release named in `hacs.json` (hassfest rejects an exact pin of a package core depends on). `requirements.txt` pins that same version exactly for the test environment. Change them together, and only to a soco release that is at least 14 days old. The `homeassistant` pin in `requirements.txt` is the test environment and moves in lockstep with `pytest-homeassistant-custom-component`; it may trail the `hacs.json` minimum.
-- **Tokens live in HA storage only** (`.storage/sonos_music.tokens`, via `HassTokenStore`). Never put a token in a config entry, a log line, or diagnostics.
+- **Tokens live in the config entry only** (`entry.data["token"]`, managed by Home Assistant's `OAuth2Session`). The client ID and secret live in Application Credentials. Never put any of them in a log line, an error message, or diagnostics.
+- **SoundCloud's auth header is `Authorization: OAuth <token>`**, not `Bearer`. Do not use `OAuth2Session.async_request`, which sends `Bearer`.
+- **The access token only goes to `https://api.soundcloud.com`.** Paging links (`next_href`) come from the frontend and from API responses; `api.py` checks them before use. Keep that check.
+- **Never hard-code `sn` or the account id.** They differ per household and are discovered from a SoundCloud favorite on the speaker, with options as override. No real household account id belongs in code, tests or docs; tests use made-up ones.
+- **The playback URI and DIDL are pinned by tests, character for character.** They were proven on a real system. Change them only on the evidence of another house test.
+- **SoundCloud identifies objects by `urn`** (`soundcloud:tracks:123`) and uses URNs in paths. The numeric `id` is read only as a fallback.
 - **Play never changes volume.** There is a test for it. Do not add volume or mute calls to the play path.
-- **Tests mock soco at two seams only**: the `SoCo` speaker object and `MusicServiceSoapClient.call`. The code between (service lookup, auth, parsing, DIDL) is real soco, so a soco bump that changes behavior shows up as a test failure. Network access is blocked in tests.
+- **Config entry version is 2.** Version 1 entries (the SMAPI linking spike) are refused by `async_migrate_entry`; there is no migration.
+- **Tests mock two seams only**: the `SoCo` speaker object, and HTTP to SoundCloud (`aioclient_mock`). The code between is real, including soco's parsing of the favorites DIDL and Home Assistant's OAuth2 token handling, so a soco or Home Assistant bump that changes behavior shows up as a test failure. Network access is blocked in tests.
 - **`strings.json` and `translations/en.json` are the same file.** Edit both.
 - **No em-dashes** in code, comments, docs, commit messages or PR text.
 
 ## Status
 
-v0, a spike: config flow with account linking, token store, search, browse, play (three modes), diagnostics. Unit tested with soco mocked. Not yet proven against a real Sonos system; the README lists what the first house test must check.
+Second iteration. The first (SMAPI account linking through soco) was disproven by a house test: SoundCloud refuses linking for non-Sonos clients. This version has the OAuth config flow, discovery of `sn` and the account id, search, browse, play (three modes, tracks and playlists), reauthentication and diagnostics. Unit tested with the speaker and the SoundCloud API mocked. The playback URI and DIDL were proven with `SetAVTransportURI` on a real system; the queue path, playlists and the SoundCloud sign-in have not been. The README lists what the next house test must check.
 
 ## Releases
 

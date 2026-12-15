@@ -8,28 +8,52 @@ from custom_components.sonos_music.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 
-from .conftest import HOUSEHOLD_ID, KEY, TOKEN
+from .conftest import (
+    ACCESS_TOKEN,
+    ACCOUNT_ID,
+    CLIENT_ID,
+    CLIENT_SECRET,
+    REFRESH_TOKEN,
+    SN,
+    USERNAME,
+)
 
 
-async def test_diagnostics_redact_token(hass, loaded_entry):
-    """The token, its key and the household id never appear in diagnostics."""
+async def test_diagnostics_redact_tokens(hass, loaded_entry):
+    """Tokens and the app's credentials never appear in diagnostics."""
     diagnostics = await async_get_config_entry_diagnostics(hass, loaded_entry)
 
-    assert diagnostics["stored_login"] == {
-        "token": "**REDACTED**",
-        "key": "**REDACTED**",
+    assert diagnostics["entry"]["data"]["token"] == "**REDACTED**"
+    assert diagnostics["entry"]["data"]["username"] == USERNAME
+    assert diagnostics["entry"]["options"] == {"sn": SN, "account_id": ACCOUNT_ID}
+    assert diagnostics["entry"]["version"] == 2
+    assert diagnostics["token_expires_at"] > 0
+    assert diagnostics["playback"] == {
+        "sn": SN,
+        "sn_source": "discovered",
+        "account_id": ACCOUNT_ID,
+        "account_id_source": "discovered",
+        "categories": ["tracks", "playlists", "users"],
+        "play_modes": ["play_now", "play_next", "add_to_queue"],
     }
-    assert diagnostics["service"]["linked"] is True
-    assert diagnostics["service"]["service_name"] == "SoundCloud"
-    assert diagnostics["entry"]["options"] == {"sn": 25}
     dumped = json.dumps(diagnostics)
-    assert TOKEN not in dumped
-    assert KEY not in dumped
-    assert HOUSEHOLD_ID not in dumped
+    for secret in (ACCESS_TOKEN, REFRESH_TOKEN, CLIENT_SECRET, CLIENT_ID):
+        assert secret not in dumped
 
 
-async def test_diagnostics_without_token(hass, config_entry):
-    """An unlinked, unloaded entry still produces diagnostics."""
+async def test_diagnostics_redact_credentials_wherever_they_show_up(hass, config_entry):
+    """A client secret that ends up in entry data is redacted too."""
+    hass.config_entries.async_update_entry(
+        config_entry,
+        data={
+            **config_entry.data,
+            "client_secret": CLIENT_SECRET,
+            "nested": {"refresh_token": REFRESH_TOKEN, "access_token": ACCESS_TOKEN},
+        },
+    )
     diagnostics = await async_get_config_entry_diagnostics(hass, config_entry)
-    assert diagnostics["stored_login"] is None
-    assert diagnostics["service"] is None
+    # Not loaded: no playback section, but the entry is still described.
+    assert diagnostics["playback"] is None
+    dumped = json.dumps(diagnostics)
+    for secret in (ACCESS_TOKEN, REFRESH_TOKEN, CLIENT_SECRET):
+        assert secret not in dumped

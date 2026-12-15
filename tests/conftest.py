@@ -1,163 +1,134 @@
 """
 Shared fixtures for the Sonos Music test suite.
 
-soco is exercised for real down to two seams: the speaker object (``SoCo``,
-replaced by a ``MagicMock``) and the SMAPI SOAP transport
-(``MusicServiceSoapClient.call``, replaced by ``FakeSmapi``). Everything
-between (service lookup, auth flow, response parsing, DIDL) is soco's code.
+Two seams are faked: the speaker object (``SoCo``, replaced by a
+``MagicMock``) and HTTP to SoundCloud (``aioclient_mock``). Everything
+between is real code, including soco's parsing of the favorites a speaker
+returns and Home Assistant's OAuth2 token handling.
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from xml.sax.saxutils import escape
 
 import pytest
+from homeassistant.components.application_credentials import (
+    ClientCredential,
+    async_import_client_credential,
+)
 from homeassistant.const import CONF_HOST
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
-from soco.exceptions import MusicServiceException
-from soco.music_services.music_service import MusicServiceSoapClient
+from soco.music_library import MusicLibrary
 
 from custom_components.sonos_music.const import (
-    CONF_HOUSEHOLD_ID,
-    CONF_SERVICE_ID,
-    CONF_SERVICE_NAME,
+    CONF_ACCOUNT_ID,
+    CONF_DISCOVERED_ACCOUNT_ID,
+    CONF_DISCOVERED_SN,
+    CONF_PERMALINK_URL,
     CONF_SN,
+    CONF_USER_ID,
+    CONF_USERNAME,
     DOMAIN,
-    STORAGE_KEY,
 )
 
 HOST = "192.168.1.50"
 HOUSEHOLD_ID = "Sonos_HOUSEHOLD"
-SERVICE_ID = "160"
-SERVICE_TYPE = "40967"
-TOKEN = "TOKEN-SECRET"
-KEY = "KEY-SECRET"
-REG_URL = "https://soundcloud.example/activate"
-LINK_CODE = "ABC123"
 PLAYER_ENTITY_ID = "media_player.kitchen"
 PLAYER_UID = "RINCON_KITCHEN01400"
 
-SERVICES_XML = """<Services SchemaVersion="1">
-<Service Id="160" Name="SoundCloud" Version="1.1"
-  Uri="http://sc.example/smapi" SecureUri="https://sc.example/smapi"
-  ContainerType="MService" Capabilities="513">
-  <Policy Auth="AppLink" PollInterval="30"/>
-  <Presentation><PresentationMap Version="2" Uri="https://sc.example/pmap.xml"/></Presentation>
-</Service>
-<Service Id="9" Name="Linky" Version="1.1"
-  Uri="http://linky.example/smapi" SecureUri="https://linky.example/smapi"
-  ContainerType="MService" Capabilities="513">
-  <Policy Auth="DeviceLink" PollInterval="30"/>
-  <Presentation><PresentationMap Version="2" Uri="https://linky.example/pmap.xml"/></Presentation>
-</Service>
-<Service Id="254" Name="Anon Radio" Version="1.1"
-  Uri="http://radio.example/smapi" SecureUri="https://radio.example/smapi"
-  ContainerType="MService" Capabilities="513">
-  <Policy Auth="Anonymous" PollInterval="30"/>
-</Service>
-</Services>"""
+CLIENT_ID = "CLIENT-ID"
+CLIENT_SECRET = "CLIENT-SECRET"
+CREDENTIAL_ID = "soundcloud_app"
+ACCESS_TOKEN = "ACCESS-TOKEN-SECRET"
+REFRESH_TOKEN = "REFRESH-TOKEN-SECRET"
 
-PMAP_XML = b"""<Presentation><PresentationMap type="Search"><Match><SearchCategories>
-<Category id="tracks" mappedId="search:tracks"/>
-<Category id="artists" mappedId="search:artists"/>
-<Category id="playlists" mappedId="search:playlists"/>
-<Category id="albums" mappedId="search:albums"/>
-</SearchCategories></Match></PresentationMap></Presentation>"""
-
-TRACK = {
-    "id": "track:111",
-    "itemType": "track",
-    "title": "Song One",
-    "mimeType": "audio/mpeg",
-    "trackMetadata": {
-        "artist": "Artist A",
-        "album": "Album A",
-        "albumArtURI": "https://img.example/1.jpg",
-        "duration": "200",
-        "canPlay": "true",
-    },
+USER_ID = "948745750"
+USERNAME = "house.listener"
+PERMALINK_URL = "https://soundcloud.com/house-listener"
+ME = {
+    "urn": f"soundcloud:users:{USER_ID}",
+    "kind": "user",
+    "username": USERNAME,
+    "permalink_url": PERMALINK_URL,
+    "avatar_url": "https://i1.sndcdn.com/avatars-000-large.jpg",
 }
-PLAYLIST = {
-    "id": "playlist:9",
-    "itemType": "playlist",
-    "title": "Mix",
-    "artist": "DJ B",
-    "albumArtURI": {
-        "@requiresAuthentication": "false",
-        "#text": "https://img.example/p.jpg",
-    },
-    "canPlay": "true",
-    "canEnumerate": "true",
-}
-LIKES = {"id": "likes", "itemType": "container", "title": "Likes", "canPlay": "false"}
+
+SN = 7
+ACCOUNT_ID = "abcd1234"
+
+DIDL_NS = (
+    'xmlns:dc="http://purl.org/dc/elements/1.1/"'
+    ' xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/"'
+    ' xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/"'
+    ' xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"'
+)
 
 
-class FakeSmapi:
-    """Stand-in for the SMAPI SOAP transport of a music service."""
+def favorite_xml(number: int, title: str, uri: str, desc: str) -> str:
+    """Return one Sonos favorite the way a speaker lists it."""
+    res_md = (
+        f"<DIDL-Lite {DIDL_NS}>"
+        f'<item id="10032028fav{number}" parentID="10032028fav{number}"'
+        f' restricted="true"><dc:title>{title}</dc:title>'
+        "<upnp:class>object.item.audioItem.musicTrack</upnp:class>"
+        '<desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">'
+        f"{desc}</desc></item></DIDL-Lite>"
+    )
+    return (
+        f'<item id="FV:2/{number}" parentID="FV:2" restricted="false">'
+        f"<dc:title>{title}</dc:title>"
+        "<upnp:class>object.itemobject.item.sonos-favorite</upnp:class>"
+        f"<r:ordinal>{number}</r:ordinal>"
+        f'<res protocolInfo="sonos.com-http:*:audio/mpeg:*">{escape(uri)}</res>'
+        "<r:type>instantPlay</r:type>"
+        f"<r:description>Favorite {number}</r:description>"
+        f"<r:resMD>{escape(res_md)}</r:resMD>"
+        "</item>"
+    )
 
-    def __init__(self) -> None:
-        """Start with canned answers for every SMAPI method the code calls."""
-        self.calls: list[tuple[str, dict]] = []
-        self.on_event_loop: list[bool] = []
-        self.errors: dict[str, Exception] = {}
-        self.responses: dict[str, dict] = {
-            "getAppLink": {
-                "getAppLinkResult": {
-                    "authorizeAccount": {
-                        "appUrlStringId": "SIGN_IN",
-                        "deviceLink": {
-                            "regUrl": REG_URL,
-                            "linkCode": LINK_CODE,
-                            "showLinkCode": "true",
-                        },
-                    }
-                }
-            },
-            "getDeviceLinkCode": {
-                "getDeviceLinkCodeResult": {
-                    "regUrl": REG_URL,
-                    "linkCode": LINK_CODE,
-                    "linkDeviceId": "LINKDEV",
-                }
-            },
-            "getDeviceAuthToken": {
-                "getDeviceAuthTokenResult": {"authToken": TOKEN, "privateKey": KEY}
-            },
-            "search": {
-                "searchResult": {
-                    "index": "0",
-                    "count": "2",
-                    "total": "2",
-                    "mediaMetadata": TRACK,
-                    "mediaCollection": PLAYLIST,
-                }
-            },
-            "getMetadata": {
-                "getMetadataResult": {
-                    "index": "0",
-                    "count": "2",
-                    "total": "2",
-                    "mediaCollection": [LIKES, PLAYLIST],
-                }
-            },
-        }
 
-    def __call__(self, soap_client, method, args=None):
-        self.on_event_loop.append(threading.current_thread() is threading.main_thread())
-        self.calls.append((method, dict(args or [])))
-        if method in self.errors:
-            raise self.errors[method]
-        if method not in self.responses:
-            msg = f"unexpected SMAPI call {method}"
-            raise MusicServiceException(msg)
-        return self.responses[method]
+SPOTIFY_FAVORITE = favorite_xml(
+    1,
+    "Elsewhere",
+    "x-sonos-spotify:spotify%3atrack%3aabc?sid=12&flags=8232&sn=3",
+    "SA_RINCON3079_X_#Svc3079-ffff0000-Token",
+)
+SOUNDCLOUD_FAVORITE = favorite_xml(
+    2,
+    "Liked Song",
+    "x-sonosapi-hls-static:track-%3esoundcloud%3atracks%3a555"
+    f"?sid=160&flags=8232&sn={SN}",
+    f"SA_RINCON40967_X_#Svc40967-{ACCOUNT_ID}-Token",
+)
 
-    def methods(self) -> list[str]:
-        return [method for method, _ in self.calls]
+
+def set_favorites(device, *favorites: str) -> None:
+    """Make the fake speaker list these favorites."""
+    device.contentDirectory.Browse.return_value = {
+        "Result": f"<DIDL-Lite {DIDL_NS}>{''.join(favorites)}</DIDL-Lite>",
+        "NumberReturned": str(len(favorites)),
+        "TotalMatches": str(len(favorites)),
+        "UpdateID": "1",
+    }
+
+
+def token(expires_in: int = 3600) -> dict:
+    """Return a stored OAuth token that expires in the given seconds."""
+    return {
+        "access_token": ACCESS_TOKEN,
+        "refresh_token": REFRESH_TOKEN,
+        "expires_in": 3599,
+        "expires_at": time.time() + expires_in,
+        "scope": "",
+        "token_type": "bearer",
+    }
 
 
 @pytest.fixture(autouse=True)
@@ -166,59 +137,67 @@ def auto_enable_custom_integrations(enable_custom_integrations):
     return enable_custom_integrations
 
 
+@pytest.fixture(autouse=True)
+async def credentials(hass):
+    """Register the user's SoundCloud app as an application credential."""
+    assert await async_setup_component(hass, "application_credentials", {})
+    await async_import_client_credential(
+        hass,
+        DOMAIN,
+        ClientCredential(CLIENT_ID, CLIENT_SECRET, name="My SoundCloud app"),
+        CREDENTIAL_ID,
+    )
+
+
 @pytest.fixture
 def device():
-    """Return the fake speaker that stands for the Sonos household."""
+    """
+    Return the fake speaker that stands for the Sonos household.
+
+    Its music library is soco's real one, reading from the faked
+    ContentDirectory service. One Spotify and one SoundCloud favorite.
+    """
     device = MagicMock(name="device")
     device.household_id = HOUSEHOLD_ID
-    device.musicServices.ListAvailableServices.return_value = {
-        "AvailableServiceDescriptorList": SERVICES_XML
-    }
-    device.systemProperties.GetString.return_value = {"StringValue": "DEVICE-ID"}
-    device.deviceProperties.GetHouseholdID.return_value = {
-        "CurrentHouseholdID": HOUSEHOLD_ID
-    }
-    device.music_library.get_sonos_favorites.return_value = []
+    device.on_event_loop = []
+
+    def browse(*args, **kwargs):
+        device.on_event_loop.append(
+            threading.current_thread() is threading.main_thread()
+        )
+        return device.contentDirectory.Browse.return_value
+
+    device.contentDirectory.Browse.side_effect = browse
+    set_favorites(device, SPOTIFY_FAVORITE, SOUNDCLOUD_FAVORITE)
+    device.music_library = MusicLibrary(device)
     return device
 
 
-@pytest.fixture
-def smapi():
-    """Replace the SMAPI SOAP transport with a fake."""
-    fake = FakeSmapi()
-    with patch.object(MusicServiceSoapClient, "call", autospec=True, side_effect=fake):
-        yield fake
-
-
 @pytest.fixture(autouse=True)
-def soco_seams(device, smapi):
-    """Patch every way soco could reach the network."""
+def soco_seams(device):
+    """Patch every way the speaker discovery could reach the network."""
     with (
         patch("custom_components.sonos_music.client.SoCo", return_value=device) as soco,
         patch(
             "custom_components.sonos_music.client.socket.gethostbyname",
             side_effect=lambda host: host,
         ),
-        patch(
-            "soco.music_services.music_service.requests.get",
-            return_value=SimpleNamespace(content=PMAP_XML),
-        ),
-        patch(
-            "soco.music_services.accounts.Account.get_accounts",
-            side_effect=OSError("no account list on this firmware"),
-        ),
     ):
         yield soco
 
 
-@pytest.fixture
-def stored_token(hass_storage):
-    """Seed Home Assistant storage with a token for SoundCloud."""
-    hass_storage[STORAGE_KEY] = {
-        "version": 1,
-        "minor_version": 1,
-        "key": STORAGE_KEY,
-        "data": {"default": {f"{SERVICE_ID}#{HOUSEHOLD_ID}": [TOKEN, KEY]}},
+def entry_data(**overrides) -> dict:
+    """Return the data of a configured entry."""
+    return {
+        "auth_implementation": CREDENTIAL_ID,
+        "token": token(),
+        CONF_USER_ID: USER_ID,
+        CONF_USERNAME: USERNAME,
+        CONF_PERMALINK_URL: PERMALINK_URL,
+        CONF_HOST: HOST,
+        CONF_DISCOVERED_SN: SN,
+        CONF_DISCOVERED_ACCOUNT_ID: ACCOUNT_ID,
+        **overrides,
     }
 
 
@@ -227,23 +206,19 @@ def config_entry(hass):
     """Return a Sonos Music config entry added to hass (not set up)."""
     entry = MockConfigEntry(
         domain=DOMAIN,
-        title="SoundCloud",
-        unique_id=f"{HOUSEHOLD_ID}_{SERVICE_ID}",
-        data={
-            CONF_HOST: HOST,
-            CONF_HOUSEHOLD_ID: HOUSEHOLD_ID,
-            CONF_SERVICE_NAME: "SoundCloud",
-            CONF_SERVICE_ID: SERVICE_ID,
-        },
-        options={CONF_SN: 25},
+        version=2,
+        title=USERNAME,
+        unique_id=USER_ID,
+        data=entry_data(),
+        options={CONF_SN: SN, CONF_ACCOUNT_ID: ACCOUNT_ID},
     )
     entry.add_to_hass(hass)
     return entry
 
 
 @pytest.fixture
-async def loaded_entry(hass, config_entry, stored_token):
-    """Return a linked, loaded Sonos Music config entry."""
+async def loaded_entry(hass, config_entry):
+    """Return a signed-in, loaded Sonos Music config entry."""
     assert await hass.config_entries.async_setup(config_entry.entry_id)
     await hass.async_block_till_done()
     return config_entry
@@ -256,13 +231,17 @@ def coordinator():
     coordinator.get_current_track_info.return_value = {"playlist_position": "3"}
     coordinator.queue_size = 10
     coordinator.on_event_loop = []
+    coordinator.appended = 0
 
     def add_uri_to_queue(args, **kwargs):
         coordinator.on_event_loop.append(
             threading.current_thread() is threading.main_thread()
         )
         desired = dict(args)["DesiredFirstTrackNumberEnqueued"]
-        return {"FirstTrackNumberEnqueued": str(desired or 11)}
+        if not desired:
+            coordinator.appended += 1
+            desired = coordinator.queue_size + coordinator.appended
+        return {"FirstTrackNumberEnqueued": str(desired)}
 
     coordinator.avTransport.AddURIToQueue.side_effect = add_uri_to_queue
     return coordinator

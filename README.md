@@ -1,40 +1,80 @@
 # Sonos Music
 
-A Home Assistant custom integration that lets your own dashboard cards search, browse and play a Sonos music service on a Sonos player. It is built for SoundCloud and should work with any service that links an account through a link code (Sonos "AppLink" or "DeviceLink" services).
+A Home Assistant custom integration that lets your own dashboard cards search and browse SoundCloud and play the results on a Sonos player. There are no entities and no UI beyond the config flow: this is a backend for Lovelace cards, reached over Home Assistant's WebSocket API.
 
-It talks to the music service the same way a Sonos controller does (SMAPI), through [soco](https://github.com/SoCo/SoCo), and hands the results to the frontend over Home Assistant's WebSocket API. There are no entities and no UI beyond the config flow: this is a backend for Lovelace cards.
+It works in two halves:
 
-**Status: v0, a spike.** Search, browse and play are implemented and unit tested against a mocked speaker and service. It has not yet been proven on a real Sonos system. See [What v0 has not proven](#what-v0-has-not-proven).
+- **Search and library** come from [SoundCloud's public API](https://developers.soundcloud.com/docs/api/guide), signed in as you (OAuth 2.1 with PKCE, through Home Assistant's Application Credentials).
+- **Playback** goes through the SoundCloud account that is already linked in the Sonos app. The integration hands the speaker a track address and metadata; the speaker streams the audio itself. Home Assistant never proxies audio.
+
+**Status: second iteration.** The first version tried to link a music service the way a Sonos controller does (SMAPI). A house test showed SoundCloud refuses that for anything but Sonos's own apps, and also showed which track address and metadata a speaker accepts. This version is built on those findings. It is unit tested with a mocked speaker and mocked SoundCloud API. See [What still needs a house test](#what-still-needs-a-house-test).
 
 ## Requirements
 
 - Home Assistant 2026.12.0 or newer. The integration requires soco 0.32.5 or newer, the library Home Assistant's own Sonos integration ships, and uses whatever version Home Assistant has installed, so the two never fight over it.
-- A Sonos system with the music service already added in the Sonos app.
-- The Sonos integration is optional. With it, you can pick a speaker from a list and play on its media players. Without it, enter a speaker's IP address during setup.
+- A Sonos system with SoundCloud added in the Sonos app.
+- A SoundCloud account that can register an API app. SoundCloud currently requires an **Artist Pro** subscription for that.
+- At least one SoundCloud track saved to **My Sonos** (a Sonos favorite) is strongly recommended: the integration reads from it how your household addresses its SoundCloud account. See [Account serial number and account id](#account-serial-number-and-account-id).
+- The Sonos integration is optional for setup (you can enter a speaker's IP address) but needed for playback, which targets its media players.
 
 ## Install
 
 Through [HACS](https://hacs.xyz): add `https://github.com/bharat/homeassistant-sonos-music` as a custom repository of type "Integration", install "Sonos Music", and restart Home Assistant.
 
-Then go to Settings, Devices & services, Add integration, and pick "Sonos Music".
+## Setup
 
-## Setup and the one-time link step
+### 1. Create a SoundCloud app
 
-1. **Speaker.** Pick any speaker of the Sonos household, either a media player from the Sonos integration or an IP address. The speaker only identifies the household and answers a few questions about it; music is not tied to it.
-2. **Music service.** Pick the service. SoundCloud is preselected. The list shows every service Sonos offers, so pick one you have added to your Sonos system.
-3. **Link.** The integration asks the service for a link address and code and shows both. Open the address in a browser, sign in, approve access, then press Submit. The integration fetches a token and stores it in Home Assistant's storage (`.storage/sonos_music.tokens`), never in the config entry.
+1. Sign in to SoundCloud with the Artist Pro account and open [your apps](https://soundcloud.com/you/apps).
+2. Register a new app. The name and website are up to you.
+3. Set the app's **redirect URI** to exactly:
 
-If the service refuses to start linking, or linking never completes, the form says so. Some services only allow linking from the Sonos app; this integration cannot link those. The service's exact answer is in the Home Assistant log.
+   ```
+   https://my.home-assistant.io/redirect/oauth
+   ```
 
-Removing the integration entry deletes the stored token. To link again, remove the entry and add it again.
+   This is Home Assistant's standard OAuth redirect. It needs the `my` integration, which is part of `default_config`. If you run without it, use `https://<your Home Assistant address>/auth/external/callback` instead.
+4. Note the app's **client ID** and **client secret**.
 
-### Account serial number (sn)
+### 2. Add the application credentials
 
-Sonos numbers each linked music account in a household. Playback needs that number. The integration looks for it during setup (in the speaker's account list, then in your Sonos favorites from the same service) and otherwise uses 25. You can change it under the entry's Configure button. If items enqueue but do not play, or play from the wrong account, this number is the first thing to check: look for `sn=` in the address of a Sonos favorite from the same service.
+In Home Assistant go to Settings, Devices & services, the three-dot menu, **Application credentials**, **Add application credential**. Pick "Sonos Music", give it a name, and paste the client ID and client secret. (If you skip this, adding the integration asks for them.)
+
+### 3. Add the integration
+
+Settings, Devices & services, **Add integration**, "Sonos Music".
+
+1. **Sign in.** A SoundCloud page opens. Sign in and approve access. Home Assistant stores the access and refresh token in the config entry and refreshes the access token on its own (it lasts about an hour).
+2. **Speaker.** Pick any speaker of the Sonos household, either a media player from the Sonos integration or an IP address. It is read once, to find your SoundCloud account in Sonos. Music is not tied to it.
+3. **Account.** The form shows what was found on the speaker and lets you correct it.
+
+One entry per SoundCloud account. If SoundCloud later refuses the stored login, Home Assistant shows a "reauthentication required" notice; follow it to sign in again.
+
+### Account serial number and account id
+
+Sonos addresses a linked music account with two values, and playback needs both:
+
+| Value | Where it shows up | Used for |
+|---|---|---|
+| Account serial number (`sn`) | `sn=` in the address of a Sonos favorite | the playback address |
+| Account id | between `Svc40967-` and `-Token` in a favorite's metadata | the metadata that makes the speaker show title, artist, duration and artwork |
+
+Both differ per household, so the integration does not guess them. During setup, and again every time you open the entry's **Configure** dialog, it reads the speaker's Sonos favorites and takes both values from any favorite that points at SoundCloud (`sid=160`). To make sure there is one, save any SoundCloud track to My Sonos in the Sonos app.
+
+If no SoundCloud favorite exists:
+
+- `sn` falls back to 25.
+- The account id stays empty. Tracks still play, but the speaker shows no title or artwork.
+
+You can type both values in by hand under **Configure**.
+
+### Upgrading from the first version
+
+Config entries of the first version cannot be converted (they hold no SoundCloud sign-in). If you have one, remove it and add the integration again. Home Assistant refuses to load such an entry and says so in the log.
 
 ## WebSocket API
 
-All commands need a signed-in Home Assistant user (not an admin). `entry_id` is the config entry id of the linked service. From a card, send them with `hass.callWS({...})` or `hass.connection.sendMessagePromise({...})`.
+All commands need a signed-in Home Assistant user (not an admin). `entry_id` is the config entry id. From a card, send them with `hass.callWS({...})` or `hass.connection.sendMessagePromise({...})`.
 
 ### Item shape
 
@@ -42,24 +82,31 @@ Search and browse return items in one shape:
 
 ```json
 {
-  "id": "track:111",
+  "id": "track:308946187",
   "title": "Song One",
   "artist": "Artist A",
-  "album": "Album A",
-  "album_art_uri": "https://img.example/1.jpg",
+  "album_art_uri": "https://i1.sndcdn.com/artworks-000-t500x500.jpg",
   "duration": 200,
   "item_type": "track",
   "can_play": true,
   "can_browse": false,
-  "uri": "soco://0ffffffftrack%253A111?sid=160&sn=25",
-  "metadata": "<DIDL-Lite ...>...</DIDL-Lite>"
+  "permalink_url": "https://soundcloud.com/artist-a/song-one",
+  "reason": null
 }
 ```
 
-- `id`: the service's own id. Pass it to `browse` (when `can_browse`) or `play` (when `can_play`).
-- `artist`: the track artist, or the creator of a playlist or album. `album`, `album_art_uri` and `duration` (seconds) are `null` when the service does not give them.
-- `item_type`: what the service calls it, for example `track`, `playlist`, `album`, `artist`, `container`.
-- `uri` and `metadata`: what a speaker needs to play the item. Pass them back to `play` unchanged.
+- `id`: `track:<id>`, `playlist:<id>` or `user:<id>` (SoundCloud's numeric ids), or one of the fixed folders `likes`, `playlists`, `followings`. Pass it to `browse` (when `can_browse`) or `play` (when `can_play`).
+- `artist`: for a track, its artist metadata when the uploader filled it in, otherwise the uploader's name. For a playlist, its owner. `null` for users and folders.
+- `album_art_uri`: SoundCloud's artwork in the 500 by 500 size. A track without artwork gets its uploader's avatar. `null` when there is none.
+- `duration`: seconds, or `null`.
+- `item_type`: `track`, `playlist`, `user` or `container`.
+- `permalink_url`: the item's page on soundcloud.com.
+- `reason`: why `can_play` is false for a track, otherwise `null`:
+  - `preview_only`: only a preview is available to this account (Go+ catalog).
+  - `blocked`: not available to this account or region.
+  - `not_streamable`: the uploader disabled streaming.
+
+  These tracks are listed so the card can grey them out; `play` refuses them.
 
 ### sonos_music/info
 
@@ -75,22 +122,25 @@ Response:
 {
   "entry_id": "01JEXAMPLE",
   "service_name": "SoundCloud",
-  "service_id": "160",
-  "service_type": "40967",
-  "auth_type": "AppLink",
+  "user": {
+    "id": "948745750",
+    "username": "house.listener",
+    "permalink_url": "https://soundcloud.com/house-listener"
+  },
   "sn": 25,
-  "linked": true,
-  "link_status": "linked",
-  "search_categories": ["tracks", "artists", "playlists", "albums"],
+  "sn_source": "discovered",
+  "account_id": "1a2b3c4d",
+  "account_id_source": "discovered",
+  "categories": ["tracks", "playlists", "users"],
   "play_modes": ["play_now", "play_next", "add_to_queue"]
 }
 ```
 
-`link_status` is `linked` or `not_linked`. `search_categories` comes from the service and is an empty list when it cannot be fetched.
+`sn_source` is `discovered` (read from a favorite), `manual` (set in the options) or `default` (25, nothing found). `account_id_source` is `discovered` or `manual`; both it and `account_id` are `null` when no account id is known. This command makes no network request.
 
 ### sonos_music/search
 
-Request (`category` defaults to `tracks`, `index` to 0, `count` to 50, at most 200):
+Request (`category` is `tracks` (default), `playlists` or `users`; `limit` defaults to 50, at most 50):
 
 ```json
 {
@@ -98,8 +148,7 @@ Request (`category` defaults to `tracks`, `index` to 0, `count` to 50, at most 2
   "entry_id": "01JEXAMPLE",
   "query": "daft punk",
   "category": "tracks",
-  "index": 0,
-  "count": 50
+  "limit": 50
 }
 ```
 
@@ -109,44 +158,39 @@ Response:
 {
   "category": "tracks",
   "query": "daft punk",
-  "index": 0,
-  "count": 2,
-  "items": [ { "id": "track:111", "...": "see Item shape" } ]
+  "count": 50,
+  "items": [ { "id": "track:308946187", "...": "see Item shape" } ],
+  "next_href": "https://api.soundcloud.com/tracks?..."
 }
 ```
 
-`count` is the number of items returned. Ask for the next page with `index` plus `count` until a page comes back short.
+**Paging.** `next_href` is SoundCloud's link to the next page, or `null` on the last page. To get the next page, send the same request again with `"next_href": "<the value>"` added. There is no total count. An `offset` (integer, default 0) is also accepted for a first request, but SoundCloud has deprecated it; prefer `next_href`. Only links to `https://api.soundcloud.com` are accepted.
 
 ### sonos_music/browse
 
-Request (`item_id` defaults to `root`, the service's top level, which is where your own playlists and likes live; paging as in search):
+Request (`item_id` defaults to `root`; `limit` and `next_href` as in search):
 
 ```json
 { "type": "sonos_music/browse", "entry_id": "01JEXAMPLE", "item_id": "root" }
 ```
 
+| `item_id` | Lists |
+|---|---|
+| `root` | the three folders below |
+| `likes` | tracks you liked |
+| `playlists` | your playlists |
+| `followings` | users you follow |
+| `playlist:<id>` | the tracks of a playlist |
+| `user:<id>` | the tracks a user uploaded |
+
 Response:
 
 ```json
 {
-  "item_id": "root",
-  "index": 0,
-  "count": 2,
-  "items": [
-    {
-      "id": "likes",
-      "title": "Likes",
-      "artist": null,
-      "album": null,
-      "album_art_uri": null,
-      "duration": null,
-      "item_type": "container",
-      "can_play": false,
-      "can_browse": true,
-      "uri": "x-rincon-cpcontainer:0ffffffflikes",
-      "metadata": "<DIDL-Lite ...>...</DIDL-Lite>"
-    }
-  ]
+  "item_id": "likes",
+  "count": 50,
+  "items": [ { "id": "track:308946187", "...": "see Item shape" } ],
+  "next_href": "https://api.soundcloud.com/me/likes/tracks?..."
 }
 ```
 
@@ -159,33 +203,40 @@ Request:
   "type": "sonos_music/play",
   "entry_id": "01JEXAMPLE",
   "entity_id": "media_player.kitchen",
-  "item_id": "track:111",
-  "item_type": "track",
-  "uri": "soco://0ffffffftrack%253A111?sid=160&sn=25",
-  "metadata": "<DIDL-Lite ...>...</DIDL-Lite>",
+  "item_id": "track:308946187",
   "mode": "play_now"
 }
 ```
 
-- `entity_id`: a media player of the Sonos integration. The item goes to the queue of that speaker's group.
-- `uri` and `metadata`: as returned by search or browse. Send both or neither. Without them, the integration rebuilds both from `item_id` and `item_type` (default `track`).
+- `entity_id`: a media player of the Sonos integration. The item goes to the queue of that speaker's group (the command is sent to the group coordinator).
+- `item_id`: `track:<id>` or `playlist:<id>`.
 - `mode` (default `play_now`):
   - `play_now`: insert after the current track and start playing it. The rest of the queue stays.
   - `play_next`: insert after the current track without interrupting.
   - `add_to_queue`: append to the end of the queue.
+
+A playlist is added track by track, in order, up to 200 tracks. With `play_now` the first track starts as soon as it is queued, while the rest follow. Tracks this account cannot play in full are left out.
 
 Response:
 
 ```json
 {
   "entity_id": "media_player.kitchen",
-  "item_id": "track:111",
+  "item_id": "track:308946187",
   "mode": "play_now",
-  "queue_position": 4
+  "queue_position": 4,
+  "queued": 1,
+  "skipped": 0,
+  "truncated": false
 }
 ```
 
-`queue_position` is the 1-based position of the first track that was added. Play never changes the volume.
+- `queue_position`: 1-based position of the first track that was added.
+- `queued`: how many tracks were added.
+- `skipped`: tracks of a playlist left out, because they are not playable or the speaker refused them.
+- `truncated`: `true` when a playlist had more than 200 tracks.
+
+Play never changes the volume.
 
 ### Errors
 
@@ -194,26 +245,37 @@ Failed commands use Home Assistant's standard error reply, `{"success": false, "
 | Code | Meaning |
 |---|---|
 | `not_found` | No Sonos Music entry with that `entry_id`. |
-| `not_loaded` | The entry exists but is not loaded (for example the speaker was unreachable at startup). |
-| `auth_failed` | The service rejected the stored token. Remove the entry and link again. |
-| `invalid_category` | The service has no such search category. The message lists the valid ones. |
-| `service_error` | The service or the speaker returned an error, timed out, or sent something unreadable. |
+| `not_loaded` | The entry exists but is not loaded. |
+| `auth_failed` | SoundCloud refused the stored login. A reauthentication flow has been started; sign in again. |
+| `service_error` | SoundCloud returned an error, was rate limited, timed out, or sent something unreadable. |
+| `invalid_item` | `item_id` is not one this command accepts, or `next_href` is not a SoundCloud API link. |
+| `not_playable` | The track, or every track of the playlist, cannot be played in full by this account. |
 | `player_not_found` | `entity_id` is not a Sonos media player. |
-| `play_failed` | The speaker refused the item or could not be reached. |
-| `invalid_format` | The request itself is malformed (Home Assistant's own check). |
+| `play_failed` | The speaker refused the first track or could not be reached. |
+| `invalid_format` | The request itself is malformed (Home Assistant's own check), for example an unknown `category` or `mode`. |
 
-## What v0 has not proven
+## Limits
 
-Everything below is covered by tests with a mocked speaker and service, and still needs a real Sonos system:
+- **Go+ catalog.** Tracks the API reports as preview-only for the signed-in account (typically the Go+ catalog) show up with `can_play: false` and are not sent to the speaker. The same goes for recommendations built on that catalog.
+- **No recommendations.** Stations, "related tracks", charts and the home feed are not part of this integration.
+- **SoundCloud only.** The address and metadata formats are SoundCloud's. Other Sonos music services are not supported.
+- **Rate limits.** SoundCloud limits API apps (see [its documentation](https://developers.soundcloud.com/docs/api/rate-limits)). Playing a track costs one API request; playing a playlist costs one per 200 tracks.
+- **Large playlists** are cut off at 200 tracks, and adding that many takes a while because each track is a separate request to the speaker.
 
-- Whether SoundCloud lets a third party start and complete linking at all.
-- Whether a speaker accepts the playback URIs and metadata this integration builds (they follow soco's music service code, with the account serial number added).
-- The search categories SoundCloud really offers, and what its root listing contains.
-- Finding the account serial number automatically.
+## What still needs a house test
+
+Covered by unit tests with a mocked speaker and a mocked SoundCloud API, but not yet seen working on a real system:
+
+- The SoundCloud sign-in end to end with a real app (PKCE, the redirect URI, token refresh after an hour).
+- Whether the API accepts the requests as sent (`linked_partitioning`, `access`, and `limit` on a playlist's tracks) and identifies objects by `urn` as its specification says.
+- Adding a track to the queue (`AddURIToQueue`) with the address and metadata that were proven with `SetAVTransportURI`, in all three play modes.
+- Playing a playlist track by track, including its speed.
+- Finding `sn` and the account id from the favorites on the speaker.
+- Whether a track the API calls `playable` always plays through the Sonos-linked account, and the other way around.
 
 ## Diagnostics
 
-The entry's diagnostics download contains the service details and link status. The token, its key and the household id are redacted.
+The entry's diagnostics download contains the entry data and options, the token's expiry time, and the playback values. The tokens and any client ID or secret are redacted.
 
 ## Development
 
