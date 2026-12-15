@@ -75,6 +75,8 @@ pre-commit run --all-files                          # Same hooks CI runs
 - **Tokens live in the config entry only** (`entry.data["token"]`, managed by Home Assistant's `OAuth2Session`). The client ID and secret live in Application Credentials. Never put any of them in a log line, an error message, or diagnostics.
 - **SoundCloud's auth header is `Authorization: OAuth <token>`**, not `Bearer`. Do not use `OAuth2Session.async_request`, which sends `Bearer`.
 - **The access token only goes to `https://api.soundcloud.com`.** Paging links (`next_href`) come from the frontend and from API responses; `api.py` checks them before use. Keep that check.
+- **Discovery takes the highest `sn`, and the account id only from a favorite with that `sn`.** Old favorites of a replaced link stay on a speaker. Never pair values from two favorites with different `sn`.
+- **`queue_position` comes from the speaker** (`FirstTrackNumberEnqueued`), and with shuffle on it is checked against the queue read before and after. Do not calculate it. The position sent to the speaker and the seek of `play_now` use the speaker's own numbers; that was proven with shuffle on.
 - **Never hard-code `sn` or the account id.** They differ per household and are discovered from a SoundCloud favorite on the speaker, with options as override. No real household account id belongs in code, tests or docs; tests use made-up ones.
 - **The playback URI and DIDL are pinned by tests, character for character.** They were proven on a real system. Change them only on the evidence of another house test.
 - **SoundCloud identifies objects by `urn`** (`soundcloud:tracks:123`) and uses URNs in paths. The numeric `id` is read only as a fallback.

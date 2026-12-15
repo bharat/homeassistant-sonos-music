@@ -42,6 +42,7 @@ from .const import (
     REASON_NOT_STREAMABLE,
     REASON_PREVIEW_ONLY,
     ROOT_ITEM_ID,
+    USER_PLAYLISTS_SUFFIX,
 )
 
 if TYPE_CHECKING:
@@ -62,6 +63,7 @@ HTTP_ERROR = 400
 ACCESS_ALL = "playable,preview,blocked"
 
 ITEM_ID_PATTERN = re.compile(r"^(track|playlist|user):(\d+)$")
+USER_PLAYLISTS_PATTERN = re.compile(rf"^user:(\d+):{USER_PLAYLISTS_SUFFIX}$")
 ARTWORK_SIZE_PATTERN = re.compile(r"-large(\.\w+)(\?.*)?$")
 
 type Mapper = Callable[[Any], dict[str, Any] | None]
@@ -224,7 +226,7 @@ def map_user(raw: Any) -> dict[str, Any] | None:
 
 
 def _container(item_id: str, title: str) -> dict[str, Any]:
-    """Return a fixed top-level folder."""
+    """Return a folder: one of the library's, or a user's playlists."""
     return {
         "id": item_id,
         "title": title,
@@ -424,7 +426,14 @@ class SoundCloudApi:
     async def async_browse(
         self, item_id: str, limit: int, next_href: str | None = None
     ) -> Page:
-        """List the library root, one of its folders, a playlist or a user."""
+        """
+        List the library root, one of its folders, a playlist or a user.
+
+        A user lists as a "Playlists" folder (``user:<id>:playlists``, left
+        out when the user has no public playlist) followed by the tracks the
+        user uploaded. Many profiles show only reposts and playlists, so the
+        tracks alone can be an empty list.
+        """
         if item_id == ROOT_ITEM_ID:
             return Page(root_items(), None)
         mapper: Mapper = map_track
@@ -439,10 +448,34 @@ class SoundCloudApi:
             )
         elif item_id == FOLLOWINGS_ITEM_ID:
             path, mapper, params = "/me/followings", map_user, {}
+        elif match := USER_PLAYLISTS_PATTERN.match(item_id):
+            path, mapper, params = (
+                f"/users/soundcloud:users:{match.group(1)}/playlists",
+                map_playlist,
+                {"show_tracks": "false"},
+            )
         else:
             kind, numeric = parse_item_id(item_id, ITEM_TYPE_PLAYLIST, ITEM_TYPE_USER)
             path = f"/{kind}s/soundcloud:{kind}s:{numeric}/tracks"
+            if kind == ITEM_TYPE_USER and next_href is None:
+                return await self._async_user_page(numeric, path, params, limit)
         return await self._async_page(mapper, path, params, limit, next_href)
+
+    async def _async_user_page(
+        self, user_id: str, path: str, params: Mapping[str, str], limit: int
+    ) -> Page:
+        """Return the first page of a user: a playlists folder, then tracks."""
+        page = await self._async_page(map_track, path, params, limit, None)
+        user = await self._async_get(
+            URL(f"{API_BASE}/users/soundcloud:users:{user_id}")
+        )
+        # Only a count of exactly zero says there is nothing to open.
+        if isinstance(user, dict) and user.get("playlist_count") == 0:
+            return page
+        folder = _container(
+            f"{ITEM_TYPE_USER}:{user_id}:{USER_PLAYLISTS_SUFFIX}", "Playlists"
+        )
+        return Page([folder, *page.items], page.next_href)
 
     async def async_track(self, track_id: str) -> dict[str, Any]:
         """Return one track as the API describes it."""

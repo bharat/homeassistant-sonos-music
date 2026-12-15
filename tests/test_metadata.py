@@ -114,8 +114,8 @@ def test_discover_account_survives_speaker_error(device):
     assert discover_account(device) == AccountDiscovery()
 
 
-def test_discover_account_combines_favorites(device):
-    """A favorite with a foreign descriptor still gives the serial number."""
+def test_discover_account_does_not_mix_favorites(device):
+    """The highest sn wins, and an account id of another sn is not paired."""
     set_favorites(
         device,
         favorite_xml(
@@ -126,7 +126,7 @@ def test_discover_account_combines_favorites(device):
         ),
         SOUNDCLOUD_FAVORITE,
     )
-    assert discover_account(device) == AccountDiscovery(sn=9, account_id=ACCOUNT_ID)
+    assert discover_account(device) == AccountDiscovery(sn=9, account_id=None)
 
 
 def test_discover_account_does_not_confuse_sid_prefix(device):

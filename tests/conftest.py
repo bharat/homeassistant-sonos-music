@@ -25,6 +25,7 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from soco.data_structures import DidlMusicTrack, DidlResource, Queue
 from soco.music_library import MusicLibrary
 
 from custom_components.sonos_music.const import (
@@ -226,8 +227,38 @@ async def loaded_entry(hass, config_entry):
 
 @pytest.fixture
 def coordinator():
-    """Return the fake group coordinator that play commands end up on."""
+    """
+    Return the fake group coordinator that play commands end up on.
+
+    It keeps a queue of ten tracks (``queue``, the URIs in queue order) and
+    answers ``get_queue`` from it with soco's own item classes. A track goes
+    in where the request asks, or at ``lands_at`` when a test sets it, and
+    the speaker answers with that position, or with ``reports`` when set.
+    Shuffle is off unless a test turns it on.
+    """
     coordinator = MagicMock(name="coordinator")
+    coordinator.shuffle = False
+    coordinator.queue = [f"x-file-cifs://nas/music/{n}.mp3" for n in range(1, 11)]
+    coordinator.lands_at = None
+    coordinator.reports = None
+
+    def get_queue(start=0, max_items=100):
+        coordinator.on_event_loop.append(
+            threading.current_thread() is threading.main_thread()
+        )
+        uris = coordinator.queue[start : start + max_items]
+        items = [
+            DidlMusicTrack(
+                title=f"Track {start + index}",
+                parent_id="Q:0",
+                item_id=f"Q:0/{start + index + 1}",
+                resources=[DidlResource(uri=uri, protocol_info="a:b:c:d")],
+            )
+            for index, uri in enumerate(uris)
+        ]
+        return Queue(items, len(items), len(coordinator.queue), 1)
+
+    coordinator.get_queue.side_effect = get_queue
     coordinator.get_current_track_info.return_value = {"playlist_position": "3"}
     coordinator.queue_size = 10
     coordinator.on_event_loop = []
@@ -241,7 +272,9 @@ def coordinator():
         if not desired:
             coordinator.appended += 1
             desired = coordinator.queue_size + coordinator.appended
-        return {"FirstTrackNumberEnqueued": str(desired)}
+        landed = coordinator.lands_at or desired
+        coordinator.queue.insert(landed - 1, dict(args)["EnqueuedURI"])
+        return {"FirstTrackNumberEnqueued": str(coordinator.reports or desired)}
 
     coordinator.avTransport.AddURIToQueue.side_effect = add_uri_to_queue
     return coordinator

@@ -64,6 +64,8 @@ ROOT_ITEM_ID: Final = "root"
 LIKES_ITEM_ID: Final = "likes"
 PLAYLISTS_ITEM_ID: Final = "playlists"
 FOLLOWINGS_ITEM_ID: Final = "followings"
+# The playlists of a user are the folder user:<id>:playlists.
+USER_PLAYLISTS_SUFFIX: Final = "playlists"
 
 DEFAULT_LIMIT: Final = 50
 MAX_LIMIT: Final = 50
@@ -74,6 +76,9 @@ MAX_PLAYLIST_TRACKS: Final = 200
 
 # One AddURIToQueue call. The speaker asks the service about the track first.
 ENQUEUE_TIMEOUT: Final = 30
+
+# How many queue items to ask a speaker for at a time.
+QUEUE_PAGE_SIZE: Final = 500
 
 # Why an item cannot be played.
 REASON_PREVIEW_ONLY: Final = "preview_only"
