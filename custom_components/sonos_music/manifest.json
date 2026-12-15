@@ -1,0 +1,15 @@
+{
+  "domain": "sonos_music",
+  "name": "Sonos Music",
+  "after_dependencies": ["sonos"],
+  "codeowners": ["@bharat"],
+  "config_flow": true,
+  "dependencies": ["websocket_api"],
+  "documentation": "https://github.com/bharat/homeassistant-sonos-music",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/bharat/homeassistant-sonos-music/issues",
+  "loggers": ["soco"],
+  "requirements": ["soco==0.32.5"],
+  "version": "0.0.0"
+}

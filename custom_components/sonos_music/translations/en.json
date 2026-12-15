@@ -1,0 +1,53 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Sonos speaker",
+        "description": "Pick any speaker in the Sonos household whose music service you want to use. Choose one that the Sonos integration already knows, or enter the IP address of a speaker.",
+        "data": {
+          "entity_id": "Sonos speaker",
+          "host": "Speaker IP address or host name"
+        },
+        "data_description": {
+          "entity_id": "A media player from the Sonos integration.",
+          "host": "Used instead of the speaker above when filled in."
+        }
+      },
+      "service": {
+        "title": "Music service",
+        "description": "Pick the music service to link. The list has every service Sonos offers, so pick one that is already added to your Sonos system.",
+        "data": {
+          "service": "Music service"
+        }
+      },
+      "link": {
+        "title": "Link {service}",
+        "description": "1. Open this address in a browser: {url}\n2. Sign in to {service} and approve access. If you are asked for a code, enter: **{code}**\n3. Come back here and press Submit.\n\nThe link code is valid for a few minutes."
+      }
+    },
+    "error": {
+      "no_speaker": "Pick a Sonos speaker or enter its IP address.",
+      "cannot_connect": "Could not reach the Sonos speaker. Check the address and the Home Assistant log.",
+      "no_services": "The speaker did not report any music services.",
+      "unsupported_auth": "This music service does not use account linking, so this integration cannot sign in to it.",
+      "link_failed": "The music service refused to start linking. Some services only allow linking from the Sonos app. See the Home Assistant log for the service's answer.",
+      "link_not_completed": "Linking did not complete. Approve access in the browser first, then press Submit again. If it keeps failing, the service may only allow linking from the Sonos app. See the Home Assistant log for the service's answer."
+    },
+    "abort": {
+      "already_configured": "This music service is already linked for this Sonos household."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Sonos Music options",
+        "data": {
+          "sn": "Account serial number (sn)"
+        },
+        "data_description": {
+          "sn": "The number Sonos gave this music service account in your household. Playback fails or uses the wrong account when it is wrong. Look for sn= in the address of a Sonos favorite from the same service."
+        }
+      }
+    }
+  }
+}
