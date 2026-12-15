@@ -1,24 +1,36 @@
-"""Sonos Music: search, browse and play a Sonos music service from dashboards."""
+"""Sonos Music: search and browse SoundCloud, play it on Sonos, from dashboards."""
 
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from homeassistant.const import CONF_HOST
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryNotReady,
+    OAuth2TokenRequestError,
+    OAuth2TokenRequestReauthError,
+)
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.config_entry_oauth2_flow import (
+    ImplementationUnavailableError,
+    OAuth2Session,
+    async_get_config_entry_implementation,
+)
 
-from .client import SERVICE_ERRORS, SonosMusicClient
+from .api import SoundCloudApi
 from .const import (
-    CONF_HOUSEHOLD_ID,
-    CONF_SERVICE_ID,
-    CONF_SERVICE_NAME,
+    CONF_ACCOUNT_ID,
+    CONF_DISCOVERED_ACCOUNT_ID,
+    CONF_DISCOVERED_SN,
     CONF_SN,
     DEFAULT_SN,
     DOMAIN,
+    SOURCE_DEFAULT,
+    SOURCE_DISCOVERED,
+    SOURCE_MANUAL,
 )
-from .token_store import async_get_token_store
 from .websocket import async_register_commands
 
 if TYPE_CHECKING:
@@ -26,11 +38,54 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
     from homeassistant.helpers.typing import ConfigType
 
-    type SonosMusicConfigEntry = ConfigEntry[SonosMusicClient]
+    type SonosMusicConfigEntry = ConfigEntry[SonosMusicData]
 
 _LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+# Config entries of the first version (SMAPI linking) cannot be converted:
+# they hold no SoundCloud login.
+ENTRY_VERSION = 2
+
+
+@dataclass(slots=True)
+class SonosMusicData:
+    """Runtime data of a config entry."""
+
+    api: SoundCloudApi
+    entry: SonosMusicConfigEntry
+
+    @property
+    def sn(self) -> int:
+        """Return the account serial number used in playback URIs."""
+        return int(self.entry.options.get(CONF_SN, DEFAULT_SN))
+
+    @property
+    def sn_source(self) -> str:
+        """Return where the serial number comes from."""
+        discovered = self.entry.data.get(CONF_DISCOVERED_SN)
+        if discovered is not None and discovered == self.sn:
+            return SOURCE_DISCOVERED
+        if CONF_SN in self.entry.options and (
+            discovered is not None or self.sn != DEFAULT_SN
+        ):
+            return SOURCE_MANUAL
+        return SOURCE_DEFAULT
+
+    @property
+    def account_id(self) -> str | None:
+        """Return the household's SoundCloud account id, if known."""
+        return self.entry.options.get(CONF_ACCOUNT_ID) or None
+
+    @property
+    def account_id_source(self) -> str | None:
+        """Return where the account id comes from, or None without one."""
+        if (account_id := self.account_id) is None:
+            return None
+        if account_id == self.entry.data.get(CONF_DISCOVERED_ACCOUNT_ID):
+            return SOURCE_DISCOVERED
+        return SOURCE_MANUAL
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:  # noqa: ARG001
@@ -39,28 +94,42 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:  # noqa:
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: SonosMusicConfigEntry) -> bool:
-    """Connect to the speaker and build the music service client."""
-    token_store = await async_get_token_store(hass)
-    try:
-        client = await hass.async_add_executor_job(
-            SonosMusicClient.build,
-            entry.data[CONF_HOST],
-            entry.data[CONF_SERVICE_NAME],
-            token_store,
-            entry.options.get(CONF_SN, DEFAULT_SN),
-        )
-    except SERVICE_ERRORS as err:
-        msg = f"Cannot reach the Sonos speaker at {entry.data[CONF_HOST]}: {err}"
-        raise ConfigEntryNotReady(msg) from err
-    if not client.linked:
-        _LOGGER.warning(
-            "%s is not linked: no token is stored. Remove the entry and add it "
-            "again to link the account",
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:  # noqa: ARG001
+    """Refuse entries of the first version. They must be removed and added again."""
+    if entry.version < ENTRY_VERSION:
+        _LOGGER.error(
+            "%s was set up with the first version of Sonos Music, which cannot be "
+            "converted. Remove the entry and add Sonos Music again",
             entry.title,
         )
-    entry.runtime_data = client
-    entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
+        return False
+    return True
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: SonosMusicConfigEntry) -> bool:
+    """Set up the SoundCloud session. The speaker is not contacted here."""
+    try:
+        implementation = await async_get_config_entry_implementation(hass, entry)
+    except ImplementationUnavailableError as err:
+        msg = "The SoundCloud application credentials are not available"
+        raise ConfigEntryNotReady(msg) from err
+    except ValueError as err:
+        msg = (
+            "The SoundCloud application credentials this entry was set up with "
+            "are gone. Sign in again"
+        )
+        raise ConfigEntryAuthFailed(msg) from err
+    session = OAuth2Session(hass, entry, implementation)
+    try:
+        await session.async_ensure_token_valid()
+    except OAuth2TokenRequestReauthError as err:
+        msg = "SoundCloud no longer accepts the stored login. Sign in again"
+        raise ConfigEntryAuthFailed(msg) from err
+    except OAuth2TokenRequestError as err:
+        msg = "Could not refresh the SoundCloud login"
+        raise ConfigEntryNotReady(msg) from err
+
+    entry.runtime_data = SonosMusicData(api=SoundCloudApi(hass, session), entry=entry)
     return True
 
 
@@ -68,20 +137,5 @@ async def async_unload_entry(
     hass: HomeAssistant,  # noqa: ARG001
     entry: SonosMusicConfigEntry,  # noqa: ARG001
 ) -> bool:
-    """Unload a config entry. The client holds no connections to close."""
+    """Unload a config entry. Nothing is held open."""
     return True
-
-
-async def async_remove_entry(hass: HomeAssistant, entry: SonosMusicConfigEntry) -> None:
-    """Forget the token when the entry is removed."""
-    token_store = await async_get_token_store(hass)
-    await token_store.async_delete_token_pair(
-        entry.data[CONF_SERVICE_ID], entry.data[CONF_HOUSEHOLD_ID]
-    )
-
-
-async def _async_reload_entry(
-    hass: HomeAssistant, entry: SonosMusicConfigEntry
-) -> None:
-    """Reload the entry so a changed option takes effect."""
-    await hass.config_entries.async_reload(entry.entry_id)

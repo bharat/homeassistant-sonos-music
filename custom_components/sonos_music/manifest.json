@@ -4,7 +4,7 @@
   "after_dependencies": ["sonos"],
   "codeowners": ["@bharat"],
   "config_flow": true,
-  "dependencies": ["websocket_api"],
+  "dependencies": ["application_credentials", "websocket_api"],
   "documentation": "https://github.com/bharat/homeassistant-sonos-music",
   "integration_type": "service",
   "iot_class": "cloud_polling",

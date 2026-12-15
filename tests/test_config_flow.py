@@ -1,223 +1,405 @@
-"""Tests for the Sonos Music config and options flows."""
+"""Tests for the Sonos Music config, reauth and options flows."""
 
 from __future__ import annotations
 
+from urllib.parse import parse_qs, urlparse
+
+import pytest
 from homeassistant.config_entries import SOURCE_USER
 from homeassistant.const import CONF_ENTITY_ID, CONF_HOST
 from homeassistant.data_entry_flow import FlowResultType
-from soco.exceptions import MusicServiceException
+from homeassistant.helpers import config_entry_oauth2_flow
 
 from custom_components.sonos_music.const import (
-    CONF_HOUSEHOLD_ID,
-    CONF_SERVICE_ID,
-    CONF_SERVICE_NAME,
+    CONF_ACCOUNT_ID,
+    CONF_DISCOVERED_ACCOUNT_ID,
+    CONF_DISCOVERED_SN,
+    CONF_PERMALINK_URL,
     CONF_SN,
+    CONF_USER_ID,
+    CONF_USERNAME,
     DOMAIN,
-    STORAGE_KEY,
+    OAUTH2_AUTHORIZE,
+    OAUTH2_TOKEN,
 )
-from custom_components.sonos_music.token_store import async_get_token_store
 
 from .conftest import (
+    ACCESS_TOKEN,
+    ACCOUNT_ID,
+    CLIENT_ID,
+    CLIENT_SECRET,
+    CREDENTIAL_ID,
     HOST,
-    HOUSEHOLD_ID,
-    KEY,
-    LINK_CODE,
+    ME,
+    PERMALINK_URL,
     PLAYER_ENTITY_ID,
-    REG_URL,
-    SERVICE_ID,
-    TOKEN,
+    REFRESH_TOKEN,
+    SN,
+    SPOTIFY_FAVORITE,
+    USER_ID,
+    USERNAME,
+    set_favorites,
 )
 
+REDIRECT_URI = "https://example.com/auth/external/callback"
+ME_URL = "https://api.soundcloud.com/me"
+TOKEN_RESPONSE = {
+    "access_token": ACCESS_TOKEN,
+    "refresh_token": REFRESH_TOKEN,
+    "expires_in": 3599,
+    "scope": "",
+    "token_type": "bearer",
+}
 
-async def _start(hass, user_input):
+pytestmark = pytest.mark.usefixtures("current_request_with_host")
+
+
+async def _sign_in(hass, hass_client_no_auth, aioclient_mock, result, me=ME):
+    """Walk an external OAuth step: redirect back with a code, get a token."""
+    assert result["type"] is FlowResultType.EXTERNAL_STEP
+    state = config_entry_oauth2_flow._encode_jwt(
+        hass, {"flow_id": result["flow_id"], "redirect_uri": REDIRECT_URI}
+    )
+    client = await hass_client_no_auth()
+    response = await client.get(f"/auth/external/callback?code=CODE&state={state}")
+    assert response.status == 200
+
+    aioclient_mock.clear_requests()
+    aioclient_mock.post(OAUTH2_TOKEN, json=TOKEN_RESPONSE)
+    aioclient_mock.get(ME_URL, json=me)
+    return await hass.config_entries.flow.async_configure(result["flow_id"])
+
+
+async def _to_speaker_step(hass, hass_client_no_auth, aioclient_mock):
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
     )
+    result = await _sign_in(hass, hass_client_no_auth, aioclient_mock, result)
     assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "user"
-    return await hass.config_entries.flow.async_configure(result["flow_id"], user_input)
+    assert result["step_id"] == "speaker"
+    return result
 
 
-async def _to_link_step(hass, service="SoundCloud"):
-    result = await _start(hass, {CONF_HOST: HOST})
-    assert result["step_id"] == "service"
-    return await hass.config_entries.flow.async_configure(
-        result["flow_id"], {"service": service}
+async def test_full_flow(hass, hass_client_no_auth, aioclient_mock, soco_seams, device):
+    """OAuth with PKCE, then the speaker, then the discovered account."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
     )
+    assert result["type"] is FlowResultType.EXTERNAL_STEP
+    url = urlparse(result["url"])
+    assert f"{url.scheme}://{url.netloc}{url.path}" == OAUTH2_AUTHORIZE
+    query = parse_qs(url.query)
+    assert query["response_type"] == ["code"]
+    assert query["client_id"] == [CLIENT_ID]
+    assert query["redirect_uri"] == [REDIRECT_URI]
+    assert query["code_challenge_method"] == ["S256"]
+    challenge = query["code_challenge"][0]
+    assert "state" in query
+    assert "client_secret" not in query
 
+    result = await _sign_in(hass, hass_client_no_auth, aioclient_mock, result)
 
-async def test_full_flow_by_host(hass, hass_storage, smapi, soco_seams):
-    """Host, service, link: the token lands in HA storage, not in the entry."""
-    result = await _start(hass, {CONF_HOST: HOST})
-    soco_seams.assert_called_with(HOST)
-    assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "service"
-    # SoundCloud is preselected.
-    schema = result["data_schema"].schema
-    assert next(iter(schema)).default() == "SoundCloud"
-
-    result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {"service": "SoundCloud"}
+    # The token request carried the code, the PKCE verifier and the secret.
+    method, token_url, token_data, _ = aioclient_mock.mock_calls[0]
+    assert (method, str(token_url)) == ("POST", OAUTH2_TOKEN)
+    assert token_data["grant_type"] == "authorization_code"
+    assert token_data["code"] == "CODE"
+    assert token_data["client_id"] == CLIENT_ID
+    assert token_data["client_secret"] == CLIENT_SECRET
+    assert token_data["redirect_uri"] == REDIRECT_URI
+    verifier = token_data["code_verifier"]
+    assert (
+        config_entry_oauth2_flow.LocalOAuth2ImplementationWithPkce.compute_code_challenge(
+            verifier
+        )
+        == challenge
     )
+    # The profile was read with SoundCloud's "OAuth" scheme.
+    method, me_url, _, headers = aioclient_mock.mock_calls[1]
+    assert (method, str(me_url)) == ("GET", ME_URL)
+    assert headers["Authorization"] == f"OAuth {ACCESS_TOKEN}"
+
     assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "link"
-    assert result["description_placeholders"] == {
-        "service": "SoundCloud",
-        "url": REG_URL,
-        "code": LINK_CODE,
-    }
-    assert smapi.methods() == ["getAppLink"]
+    assert result["step_id"] == "speaker"
+    assert result["description_placeholders"]["username"] == USERNAME
 
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert result["title"] == "SoundCloud"
-    assert result["data"] == {
-        CONF_HOST: HOST,
-        CONF_HOUSEHOLD_ID: HOUSEHOLD_ID,
-        CONF_SERVICE_NAME: "SoundCloud",
-        CONF_SERVICE_ID: SERVICE_ID,
-    }
-    # No account list and no favorites in the fixtures: the house default.
-    assert result["options"] == {CONF_SN: 25}
-    assert result["result"].unique_id == f"{HOUSEHOLD_ID}_{SERVICE_ID}"
-
-    method, args = smapi.calls[-1]
-    assert method == "getDeviceAuthToken"
-    assert args["linkCode"] == LINK_CODE
-    assert args["householdId"] == HOUSEHOLD_ID
-
-    # The token is in Home Assistant storage and nowhere in the entry.
-    assert hass_storage[STORAGE_KEY]["data"] == {
-        "default": {f"{SERVICE_ID}#{HOUSEHOLD_ID}": [TOKEN, KEY]}
-    }
-    assert TOKEN not in str(result["data"])
-    # Every soco call ran in the executor.
-    assert smapi.on_event_loop
-    assert not any(smapi.on_event_loop)
-
-
-async def test_flow_by_sonos_entity(hass, sonos_player, soco_seams):
-    """A speaker known to the Sonos integration supplies the address."""
-    result = await _start(hass, {CONF_ENTITY_ID: PLAYER_ENTITY_ID})
-    assert result["step_id"] == "service"
-    soco_seams.assert_called_with(HOST)
-
-
-async def test_flow_device_link_service(hass, smapi):
-    """A DeviceLink service links with its own link device id."""
-    result = await _to_link_step(hass, "Linky")
-    assert result["step_id"] == "link"
-    assert smapi.methods() == ["getDeviceLinkCode"]
-
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
-    assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert smapi.calls[-1] == (
-        "getDeviceAuthToken",
-        {
-            "householdId": HOUSEHOLD_ID,
-            "linkCode": LINK_CODE,
-            "linkDeviceId": "LINKDEV",
-        },
-    )
-
-
-async def test_sn_discovered_from_favorites(hass, device):
-    """A favorite of the same service sets the serial number option."""
-    favorite = type("Favorite", (), {})()
-    favorite.resources = [type("Res", (), {"uri": "x:t.mp3?sid=160&flags=1&sn=7"})()]
-    device.music_library.get_sonos_favorites.return_value = [favorite]
-
-    result = await _to_link_step(hass)
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
-    assert result["options"] == {CONF_SN: 7}
-
-
-async def test_no_speaker_given(hass):
-    """Neither an entity nor a host is an error on the first step."""
-    result = await _start(hass, {})
-    assert result["type"] is FlowResultType.FORM
-    assert result["errors"] == {"base": "no_speaker"}
-
-
-async def test_entity_that_is_not_sonos(hass):
-    """An entity the Sonos integration does not own is rejected."""
-    result = await _start(hass, {CONF_ENTITY_ID: "media_player.other"})
-    assert result["errors"] == {"base": "no_speaker"}
-
-
-async def test_cannot_connect(hass, device):
-    """A speaker that does not answer is reported, and the user can retry."""
-    device.musicServices.ListAvailableServices.side_effect = OSError("timed out")
-    result = await _start(hass, {CONF_HOST: HOST})
-    assert result["step_id"] == "user"
-    assert result["errors"] == {"base": "cannot_connect"}
-
-    device.musicServices.ListAvailableServices.side_effect = None
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"], {CONF_HOST: HOST}
     )
-    assert result["step_id"] == "service"
-
-
-async def test_unsupported_auth_type(hass, smapi):
-    """A service without account linking cannot be set up."""
-    result = await _to_link_step(hass, "Anon Radio")
-    assert result["step_id"] == "service"
-    assert result["errors"] == {"base": "unsupported_auth"}
-    assert smapi.calls == []
-
-
-async def test_link_refused_by_service(hass, smapi):
-    """The service refusing to hand out a link code is a clear error."""
-    smapi.errors["getAppLink"] = MusicServiceException("Client.NOT_AUTHORIZED")
-    result = await _to_link_step(hass)
+    soco_seams.assert_called_with(HOST)
     assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "service"
-    assert result["errors"] == {"base": "link_failed"}
+    assert result["step_id"] == "account"
+    # What the SoundCloud favorite revealed is shown and prefilled.
+    assert result["description_placeholders"] == {
+        "discovered_sn": str(SN),
+        "discovered_account_id": ACCOUNT_ID,
+    }
+    suggested = {
+        str(key): key.description["suggested_value"]
+        for key in result["data_schema"].schema
+    }
+    assert suggested == {CONF_SN: SN, CONF_ACCOUNT_ID: ACCOUNT_ID}
+    # The speaker was read in the executor.
+    assert device.on_event_loop
+    assert not any(device.on_event_loop)
 
-
-async def test_link_not_completed_then_retry(hass, hass_storage, smapi):
-    """Submitting before approving fails; the same code works on retry."""
-    smapi.errors["getDeviceAuthToken"] = MusicServiceException("NOT_LINKED_RETRY")
-    result = await _to_link_step(hass)
-
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
-    assert result["type"] is FlowResultType.FORM
-    assert result["step_id"] == "link"
-    assert result["errors"] == {"base": "link_not_completed"}
-    # The URL and the code are still shown.
-    assert result["description_placeholders"]["url"] == REG_URL
-    assert result["description_placeholders"]["code"] == LINK_CODE
-    assert STORAGE_KEY not in hass_storage
-    store = await async_get_token_store(hass)
-    assert not store.has_token(SERVICE_ID, HOUSEHOLD_ID)
-
-    del smapi.errors["getDeviceAuthToken"]
-    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SN: SN, CONF_ACCOUNT_ID: ACCOUNT_ID}
+    )
     assert result["type"] is FlowResultType.CREATE_ENTRY
-    assert smapi.calls[-1][1]["linkCode"] == LINK_CODE
-    assert store.load_token_pair(SERVICE_ID, HOUSEHOLD_ID) == [TOKEN, KEY]
+    assert result["title"] == USERNAME
+    assert result["result"].unique_id == USER_ID
+    assert result["result"].version == 2
+    data = dict(result["data"])
+    stored_token = data.pop("token")
+    assert stored_token["access_token"] == ACCESS_TOKEN
+    assert stored_token["refresh_token"] == REFRESH_TOKEN
+    assert data == {
+        "auth_implementation": CREDENTIAL_ID,
+        CONF_USER_ID: USER_ID,
+        CONF_USERNAME: USERNAME,
+        CONF_PERMALINK_URL: PERMALINK_URL,
+        CONF_HOST: HOST,
+        CONF_DISCOVERED_SN: SN,
+        CONF_DISCOVERED_ACCOUNT_ID: ACCOUNT_ID,
+    }
+    assert result["options"] == {CONF_SN: SN, CONF_ACCOUNT_ID: ACCOUNT_ID}
 
 
-async def test_already_configured(hass, config_entry, smapi):
-    """The same service in the same household cannot be linked twice."""
-    result = await _to_link_step(hass)
+async def test_speaker_from_sonos_entity(
+    hass, hass_client_no_auth, aioclient_mock, sonos_player, soco_seams
+):
+    """A speaker known to the Sonos integration supplies the address."""
+    result = await _to_speaker_step(hass, hass_client_no_auth, aioclient_mock)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_ENTITY_ID: PLAYER_ENTITY_ID}
+    )
+    assert result["step_id"] == "account"
+    soco_seams.assert_called_with(HOST)
+
+
+async def test_no_soundcloud_favorite_falls_back(
+    hass, hass_client_no_auth, aioclient_mock, device
+):
+    """Without a SoundCloud favorite: sn 25, no account id, both editable."""
+    set_favorites(device, SPOTIFY_FAVORITE)
+    result = await _to_speaker_step(hass, hass_client_no_auth, aioclient_mock)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: HOST}
+    )
+    assert result["step_id"] == "account"
+    assert result["description_placeholders"] == {
+        "discovered_sn": "not found",
+        "discovered_account_id": "not found",
+    }
+    suggested = {
+        str(key): key.description["suggested_value"]
+        for key in result["data_schema"].schema
+    }
+    assert suggested == {CONF_SN: 25, CONF_ACCOUNT_ID: ""}
+
+    # The user knows the account id and types it in.
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_SN: 25, CONF_ACCOUNT_ID: " 1a2b3c4d "}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["options"] == {CONF_SN: 25, CONF_ACCOUNT_ID: "1a2b3c4d"}
+    assert result["data"][CONF_DISCOVERED_SN] is None
+    assert result["data"][CONF_DISCOVERED_ACCOUNT_ID] is None
+
+
+async def test_favorites_unreadable_falls_back(
+    hass, hass_client_no_auth, aioclient_mock, device
+):
+    """A speaker that answers but cannot list favorites still completes setup."""
+    device.contentDirectory.Browse.side_effect = OSError("no favorites")
+    result = await _to_speaker_step(hass, hass_client_no_auth, aioclient_mock)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: HOST}
+    )
+    assert result["step_id"] == "account"
+    assert result["description_placeholders"]["discovered_sn"] == "not found"
+
+
+async def test_no_speaker_given(hass, hass_client_no_auth, aioclient_mock):
+    """Neither an entity nor a host is an error on the speaker step."""
+    result = await _to_speaker_step(hass, hass_client_no_auth, aioclient_mock)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.FORM
+    assert result["errors"] == {"base": "no_speaker"}
+
+
+async def test_entity_that_is_not_sonos(hass, hass_client_no_auth, aioclient_mock):
+    """An entity the Sonos integration does not own is rejected."""
+    result = await _to_speaker_step(hass, hass_client_no_auth, aioclient_mock)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_ENTITY_ID: "media_player.other"}
+    )
+    assert result["errors"] == {"base": "no_speaker"}
+
+
+async def test_speaker_unreachable_then_retry(
+    hass, hass_client_no_auth, aioclient_mock, soco_seams, device
+):
+    """A speaker that does not answer is reported, and the user can retry."""
+    soco_seams.side_effect = OSError("timed out")
+    result = await _to_speaker_step(hass, hass_client_no_auth, aioclient_mock)
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: HOST}
+    )
+    assert result["step_id"] == "speaker"
+    assert result["errors"] == {"base": "cannot_connect"}
+
+    soco_seams.side_effect = None
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {CONF_HOST: HOST}
+    )
+    assert result["step_id"] == "account"
+
+
+async def test_already_configured(
+    hass, hass_client_no_auth, aioclient_mock, config_entry
+):
+    """The same SoundCloud account cannot be set up twice."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    result = await _sign_in(hass, hass_client_no_auth, aioclient_mock, result)
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
-    assert smapi.calls == []
 
 
-async def test_options_flow_sets_sn(hass, loaded_entry):
-    """The options flow edits the serial number and reloads the entry."""
+async def test_profile_rejected(hass, hass_client_no_auth, aioclient_mock):
+    """A token SoundCloud does not accept for the API aborts the flow."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    state = config_entry_oauth2_flow._encode_jwt(
+        hass, {"flow_id": result["flow_id"], "redirect_uri": REDIRECT_URI}
+    )
+    client = await hass_client_no_auth()
+    await client.get(f"/auth/external/callback?code=CODE&state={state}")
+    aioclient_mock.post(OAUTH2_TOKEN, json=TOKEN_RESPONSE)
+    aioclient_mock.get(ME_URL, status=401, json={"code": 401, "message": "nope"})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"])
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "oauth_unauthorized"
+
+
+async def test_token_exchange_refused(hass, hass_client_no_auth, aioclient_mock):
+    """SoundCloud refusing the code (bad secret, for example) aborts the flow."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    state = config_entry_oauth2_flow._encode_jwt(
+        hass, {"flow_id": result["flow_id"], "redirect_uri": REDIRECT_URI}
+    )
+    client = await hass_client_no_auth()
+    await client.get(f"/auth/external/callback?code=CODE&state={state}")
+    aioclient_mock.post(OAUTH2_TOKEN, status=401, json={"error": "invalid_client"})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"])
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "oauth_unauthorized"
+
+
+async def test_reauth(hass, hass_client_no_auth, aioclient_mock, loaded_entry):
+    """Signing in again as the same user replaces the token."""
+    result = await loaded_entry.start_reauth_flow(hass)
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "reauth_confirm"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+
+    new_token = {**TOKEN_RESPONSE, "access_token": "NEW-ACCESS"}
+    assert result["type"] is FlowResultType.EXTERNAL_STEP
+    state = config_entry_oauth2_flow._encode_jwt(
+        hass, {"flow_id": result["flow_id"], "redirect_uri": REDIRECT_URI}
+    )
+    client = await hass_client_no_auth()
+    await client.get(f"/auth/external/callback?code=CODE&state={state}")
+    aioclient_mock.post(OAUTH2_TOKEN, json=new_token)
+    aioclient_mock.get(ME_URL, json=ME)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"])
+    await hass.async_block_till_done()
+
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert loaded_entry.data["token"]["access_token"] == "NEW-ACCESS"
+    # Everything else about the entry is kept.
+    assert loaded_entry.data[CONF_HOST] == HOST
+    assert loaded_entry.data[CONF_DISCOVERED_ACCOUNT_ID] == ACCOUNT_ID
+    assert loaded_entry.options == {CONF_SN: SN, CONF_ACCOUNT_ID: ACCOUNT_ID}
+
+
+async def test_reauth_as_another_user(
+    hass, hass_client_no_auth, aioclient_mock, loaded_entry
+):
+    """Signing in again as someone else is refused and changes nothing."""
+    result = await loaded_entry.start_reauth_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    other = {**ME, "urn": "soundcloud:users:1"}
+    result = await _sign_in(hass, hass_client_no_auth, aioclient_mock, result, other)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "wrong_account"
+    assert loaded_entry.data["token"]["access_token"] == ACCESS_TOKEN
+
+
+async def test_options_flow_overrides(hass, loaded_entry, device):
+    """Options show what the speaker says now and store what the user enters."""
     result = await hass.config_entries.options.async_init(loaded_entry.entry_id)
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "init"
+    assert result["description_placeholders"] == {
+        "discovered_sn": str(SN),
+        "discovered_account_id": ACCOUNT_ID,
+    }
+    assert not any(device.on_event_loop)
 
     result = await hass.config_entries.options.async_configure(
-        result["flow_id"], {CONF_SN: 3}
+        result["flow_id"], {CONF_SN: 3, CONF_ACCOUNT_ID: "feedbeef"}
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
 
-    assert loaded_entry.options == {CONF_SN: 3}
-    assert loaded_entry.runtime_data.sn == 3
+    assert loaded_entry.options == {CONF_SN: 3, CONF_ACCOUNT_ID: "feedbeef"}
+    data = loaded_entry.runtime_data
+    assert (data.sn, data.sn_source) == (3, "manual")
+    assert (data.account_id, data.account_id_source) == ("feedbeef", "manual")
+
+
+async def test_options_flow_rediscovers(hass, config_entry, device):
+    """A favorite added after setup is picked up when options are opened."""
+    hass.config_entries.async_update_entry(
+        config_entry,
+        data={
+            **config_entry.data,
+            CONF_DISCOVERED_SN: None,
+            CONF_DISCOVERED_ACCOUNT_ID: None,
+        },
+        options={CONF_SN: 25, CONF_ACCOUNT_ID: ""},
+    )
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    assert config_entry.runtime_data.account_id is None
+    assert config_entry.runtime_data.sn_source == "default"
+
+    result = await hass.config_entries.options.async_init(config_entry.entry_id)
+    assert result["description_placeholders"]["discovered_account_id"] == ACCOUNT_ID
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {CONF_SN: SN, CONF_ACCOUNT_ID: ACCOUNT_ID}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+    assert config_entry.data[CONF_DISCOVERED_SN] == SN
+    assert config_entry.data[CONF_DISCOVERED_ACCOUNT_ID] == ACCOUNT_ID
+    data = config_entry.runtime_data
+    assert (data.sn, data.sn_source) == (SN, "discovered")
+    assert (data.account_id, data.account_id_source) == (ACCOUNT_ID, "discovered")
+
+
+async def test_options_flow_speaker_unreachable(hass, loaded_entry, soco_seams):
+    """With the speaker down, options show what was found at setup."""
+    soco_seams.side_effect = OSError("down")
+    result = await hass.config_entries.options.async_init(loaded_entry.entry_id)
+    assert result["description_placeholders"] == {
+        "discovered_sn": str(SN),
+        "discovered_account_id": ACCOUNT_ID,
+    }

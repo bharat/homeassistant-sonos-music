@@ -3,7 +3,7 @@ WebSocket commands for Sonos Music.
 
 Every command needs an authenticated user (Home Assistant's WebSocket API
 only dispatches commands on an authenticated connection) but not an admin.
-All soco calls run in the executor.
+SoundCloud calls are async; all soco calls run in the executor.
 """
 
 from __future__ import annotations
@@ -16,37 +16,57 @@ from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
-from soco.exceptions import MusicServiceAuthException
 
-from .client import SERVICE_ERRORS, SonosMusicClient, play
+from .api import (
+    InvalidItemError,
+    SoundCloudAuthError,
+    SoundCloudError,
+    numeric_id,
+    parse_item_id,
+    track_artist,
+    unplayable_reason,
+)
+from .client import SPEAKER_ERRORS, play
 from .const import (
-    DEFAULT_COUNT,
+    CATEGORY_TRACKS,
+    CONF_PERMALINK_URL,
+    CONF_USER_ID,
+    CONF_USERNAME,
+    DEFAULT_LIMIT,
     DOMAIN,
     ERR_AUTH_FAILED,
-    ERR_INVALID_CATEGORY,
+    ERR_INVALID_ITEM,
     ERR_NOT_FOUND,
     ERR_NOT_LOADED,
+    ERR_NOT_PLAYABLE,
     ERR_PLAY_FAILED,
     ERR_PLAYER_NOT_FOUND,
     ERR_SERVICE_ERROR,
+    ITEM_TYPE_PLAYLIST,
     ITEM_TYPE_TRACK,
-    MAX_COUNT,
+    MAX_LIMIT,
+    MAX_PLAYLIST_TRACKS,
     MODE_PLAY_NOW,
     PLAY_MODES,
     ROOT_ITEM_ID,
+    SEARCH_CATEGORIES,
+    SERVICE_NAME,
 )
+from .metadata import PlayableTrack, playable_track
 from .player import PlayerNotFoundError, async_resolve_soco
 
 if TYPE_CHECKING:
     from homeassistant.components.websocket_api import ActiveConnection
 
+    from . import SonosMusicData
+
 _LOGGER = logging.getLogger(__name__)
 
-_PAGING = {
-    vol.Optional("index", default=0): vol.All(int, vol.Range(min=0)),
-    vol.Optional("count", default=DEFAULT_COUNT): vol.All(
-        int, vol.Range(min=1, max=MAX_COUNT)
+_LIMIT = {
+    vol.Optional("limit", default=DEFAULT_LIMIT): vol.All(
+        int, vol.Range(min=1, max=MAX_LIMIT)
     ),
+    vol.Optional("next_href"): str,
 }
 
 
@@ -60,10 +80,10 @@ def async_register_commands(hass: HomeAssistant) -> None:
 
 
 @callback
-def _async_get_client(
+def _async_get_data(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
-) -> SonosMusicClient | None:
-    """Return the client of the entry in a message, or send an error."""
+) -> SonosMusicData | None:
+    """Return the runtime data of the entry in a message, or send an error."""
     entry = hass.config_entries.async_get_entry(msg["entry_id"])
     if entry is None or entry.domain != DOMAIN:
         connection.send_error(
@@ -79,49 +99,46 @@ def _async_get_client(
 
 
 @callback
-def _async_send_service_error(
-    connection: ActiveConnection, msg: dict[str, Any], err: Exception
+def _async_send_api_error(
+    connection: ActiveConnection, msg: dict[str, Any], err: SoundCloudError
 ) -> None:
-    """Translate a soco or transport error into a WebSocket error."""
-    if isinstance(err, MusicServiceAuthException):
-        connection.send_error(
-            msg["id"],
-            ERR_AUTH_FAILED,
-            f"The music service rejected the stored login. Link it again. ({err})",
-        )
-        return
-    _LOGGER.debug("Music service call failed", exc_info=err)
-    connection.send_error(msg["id"], ERR_SERVICE_ERROR, f"{type(err).__name__}: {err}")
+    """Translate a SoundCloud error into a WebSocket error."""
+    if isinstance(err, SoundCloudAuthError):
+        code = ERR_AUTH_FAILED
+    elif isinstance(err, InvalidItemError):
+        code = ERR_INVALID_ITEM
+    else:
+        code = ERR_SERVICE_ERROR
+        _LOGGER.debug("SoundCloud call failed", exc_info=err)
+    connection.send_error(msg["id"], code, str(err))
 
 
 @websocket_api.websocket_command(
     {vol.Required("type"): "sonos_music/info", vol.Required("entry_id"): str}
 )
-@websocket_api.async_response
-async def ws_info(
+@callback
+def ws_info(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Return the linked service, its search categories and the link status."""
-    if (client := _async_get_client(hass, connection, msg)) is None:
+    """Return who is signed in and how playback is addressed. No network I/O."""
+    if (data := _async_get_data(hass, connection, msg)) is None:
         return
-    try:
-        categories = await hass.async_add_executor_job(client.search_categories)
-    except SERVICE_ERRORS as err:
-        _LOGGER.debug("Could not fetch search categories", exc_info=err)
-        categories = []
-    linked = client.linked
+    entry_data = data.entry.data
     connection.send_result(
         msg["id"],
         {
             "entry_id": msg["entry_id"],
-            "service_name": client.service.service_name,
-            "service_id": str(client.service.service_id),
-            "service_type": str(client.service.service_type),
-            "auth_type": client.service.auth_type,
-            "sn": client.sn,
-            "linked": linked,
-            "link_status": "linked" if linked else "not_linked",
-            "search_categories": categories,
+            "service_name": SERVICE_NAME,
+            "user": {
+                "id": entry_data.get(CONF_USER_ID),
+                "username": entry_data.get(CONF_USERNAME),
+                "permalink_url": entry_data.get(CONF_PERMALINK_URL),
+            },
+            "sn": data.sn,
+            "sn_source": data.sn_source,
+            "account_id": data.account_id,
+            "account_id_source": data.account_id_source,
+            "categories": list(SEARCH_CATEGORIES),
             "play_modes": list(PLAY_MODES),
         },
     )
@@ -132,41 +149,37 @@ async def ws_info(
         vol.Required("type"): "sonos_music/search",
         vol.Required("entry_id"): str,
         vol.Required("query"): str,
-        vol.Optional("category", default="tracks"): str,
-        **_PAGING,
+        vol.Optional("category", default=CATEGORY_TRACKS): vol.In(SEARCH_CATEGORIES),
+        vol.Optional("offset", default=0): vol.All(int, vol.Range(min=0)),
+        **_LIMIT,
     }
 )
 @websocket_api.async_response
 async def ws_search(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Search the music service."""
-    if (client := _async_get_client(hass, connection, msg)) is None:
+    """Search SoundCloud for tracks, playlists or users."""
+    if (data := _async_get_data(hass, connection, msg)) is None:
         return
-    category = msg["category"]
     try:
-        categories = await hass.async_add_executor_job(client.search_categories)
-        if category not in categories:
-            connection.send_error(
-                msg["id"],
-                ERR_INVALID_CATEGORY,
-                f"Unknown category {category}. Available: {', '.join(categories)}",
-            )
-            return
-        items = await hass.async_add_executor_job(
-            client.search, category, msg["query"], msg["index"], msg["count"]
+        page = await data.api.async_search(
+            msg["category"],
+            msg["query"],
+            msg["limit"],
+            msg["offset"],
+            msg.get("next_href"),
         )
-    except SERVICE_ERRORS as err:
-        _async_send_service_error(connection, msg, err)
+    except SoundCloudError as err:
+        _async_send_api_error(connection, msg, err)
         return
     connection.send_result(
         msg["id"],
         {
-            "category": category,
+            "category": msg["category"],
             "query": msg["query"],
-            "index": msg["index"],
-            "count": len(items),
-            "items": items,
+            "count": len(page.items),
+            "items": page.items,
+            "next_href": page.next_href,
         },
     )
 
@@ -176,32 +189,71 @@ async def ws_search(
         vol.Required("type"): "sonos_music/browse",
         vol.Required("entry_id"): str,
         vol.Optional("item_id", default=ROOT_ITEM_ID): str,
-        **_PAGING,
+        **_LIMIT,
     }
 )
 @websocket_api.async_response
 async def ws_browse(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Browse a container of the music service, by default its root."""
-    if (client := _async_get_client(hass, connection, msg)) is None:
+    """Browse the signed-in user's library, a playlist or a user's tracks."""
+    if (data := _async_get_data(hass, connection, msg)) is None:
         return
     try:
-        items = await hass.async_add_executor_job(
-            client.browse, msg["item_id"], msg["index"], msg["count"]
+        page = await data.api.async_browse(
+            msg["item_id"], msg["limit"], msg.get("next_href")
         )
-    except SERVICE_ERRORS as err:
-        _async_send_service_error(connection, msg, err)
+    except SoundCloudError as err:
+        _async_send_api_error(connection, msg, err)
         return
     connection.send_result(
         msg["id"],
         {
             "item_id": msg["item_id"],
-            "index": msg["index"],
-            "count": len(items),
-            "items": items,
+            "count": len(page.items),
+            "items": page.items,
+            "next_href": page.next_href,
         },
     )
+
+
+def _playable(
+    data: SonosMusicData, raw: dict[str, Any], track_id: str
+) -> PlayableTrack:
+    """Return the URI and metadata of an API track for this household."""
+    title = raw.get("title")
+    return playable_track(
+        track_id,
+        title if isinstance(title, str) else None,
+        track_artist(raw),
+        data.sn,
+        data.account_id,
+    )
+
+
+async def _async_tracks_to_play(
+    data: SonosMusicData, item_id: str
+) -> tuple[list[PlayableTrack], int, bool]:
+    """
+    Resolve an item id to the tracks to enqueue.
+
+    Returns the playable tracks, how many were left out because they cannot
+    be played in full, and whether a playlist was cut off at the cap.
+    """
+    kind, numeric = parse_item_id(item_id, ITEM_TYPE_TRACK, ITEM_TYPE_PLAYLIST)
+    if kind == ITEM_TYPE_TRACK:
+        raw = await data.api.async_track(numeric)
+        if unplayable_reason(raw) is not None:
+            return [], 1, False
+        return [_playable(data, raw, numeric)], 0, False
+
+    raws, truncated = await data.api.async_playlist_tracks(numeric, MAX_PLAYLIST_TRACKS)
+    tracks: list[PlayableTrack] = []
+    for raw in raws:
+        track_id = numeric_id(raw, "tracks")
+        if track_id is not None and unplayable_reason(raw) is None:
+            tracks.append(_playable(data, raw, track_id))
+    return tracks, len(raws) - len(tracks), truncated
 
 
 @websocket_api.websocket_command(
@@ -210,9 +262,6 @@ async def ws_browse(
         vol.Required("entry_id"): str,
         vol.Required("entity_id"): cv.entity_id,
         vol.Required("item_id"): str,
-        vol.Optional("item_type", default=ITEM_TYPE_TRACK): str,
-        vol.Inclusive("uri", "didl"): str,
-        vol.Inclusive("metadata", "didl"): str,
         vol.Optional("mode", default=MODE_PLAY_NOW): vol.In(PLAY_MODES),
     }
 )
@@ -220,25 +269,29 @@ async def ws_browse(
 async def ws_play(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Play or enqueue an item on a Sonos media player. Never changes volume."""
-    if (client := _async_get_client(hass, connection, msg)) is None:
+    """Play or enqueue a track or playlist on a Sonos player. No volume change."""
+    if (data := _async_get_data(hass, connection, msg)) is None:
         return
     try:
         soco = async_resolve_soco(hass, msg["entity_id"])
     except PlayerNotFoundError as err:
         connection.send_error(msg["id"], ERR_PLAYER_NOT_FOUND, str(err))
         return
-    # The card normally passes back the uri and metadata it got from search
-    # or browse. Without them, both are rebuilt from the item id and type.
-    uri = msg.get("uri") or client.uri_for(msg["item_id"], msg["item_type"])
-    metadata = msg.get("metadata") or client.metadata_for(
-        msg["item_id"], msg["item_type"]
-    )
     try:
-        result = await hass.async_add_executor_job(
-            play, soco, uri, metadata, msg["mode"]
+        tracks, skipped, truncated = await _async_tracks_to_play(data, msg["item_id"])
+    except SoundCloudError as err:
+        _async_send_api_error(connection, msg, err)
+        return
+    if not tracks:
+        connection.send_error(
+            msg["id"],
+            ERR_NOT_PLAYABLE,
+            f"{msg['item_id']} has nothing this SoundCloud account can play in full",
         )
-    except SERVICE_ERRORS as err:
+        return
+    try:
+        result = await hass.async_add_executor_job(play, soco, tracks, msg["mode"])
+    except SPEAKER_ERRORS as err:
         _LOGGER.debug("Play failed", exc_info=err)
         connection.send_error(
             msg["id"], ERR_PLAY_FAILED, f"{type(err).__name__}: {err}"
@@ -250,6 +303,9 @@ async def ws_play(
             "entity_id": msg["entity_id"],
             "item_id": msg["item_id"],
             "mode": msg["mode"],
-            **result,
+            "queue_position": result["queue_position"],
+            "queued": result["queued"],
+            "skipped": skipped + len(result["failed"]),
+            "truncated": truncated,
         },
     )

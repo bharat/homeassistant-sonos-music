@@ -1,9 +1,25 @@
 {
+  "application_credentials": {
+    "description": "Sonos Music signs in to SoundCloud with your own SoundCloud app.\n\n1. Open [your SoundCloud apps]({apps_url}) and register an app (this needs an Artist Pro account).\n2. Set the app's redirect URI to `{redirect_url}`.\n3. Copy the app's client ID and client secret into this form.\n\nMore in the [documentation]({docs_url})."
+  },
   "config": {
     "step": {
-      "user": {
+      "pick_implementation": {
+        "title": "Pick the SoundCloud app",
+        "data": {
+          "implementation": "Application credentials"
+        },
+        "data_description": {
+          "implementation": "The SoundCloud app (client ID and secret) to sign in with."
+        }
+      },
+      "reauth_confirm": {
+        "title": "Sign in to SoundCloud again",
+        "description": "SoundCloud no longer accepts the stored login for {username}. Press Submit to sign in again with the same account."
+      },
+      "speaker": {
         "title": "Sonos speaker",
-        "description": "Pick any speaker in the Sonos household whose music service you want to use. Choose one that the Sonos integration already knows, or enter the IP address of a speaker.",
+        "description": "Signed in to SoundCloud as {username}.\n\nNow pick any speaker of the Sonos household you want to play on. It is read once to find the SoundCloud account that is linked in the Sonos app. Choose a speaker the Sonos integration already knows, or enter the IP address of a speaker.",
         "data": {
           "entity_id": "Sonos speaker",
           "host": "Speaker IP address or host name"
@@ -13,39 +29,56 @@
           "host": "Used instead of the speaker above when filled in."
         }
       },
-      "service": {
-        "title": "Music service",
-        "description": "Pick the music service to link. The list has every service Sonos offers, so pick one that is already added to your Sonos system.",
+      "account": {
+        "title": "SoundCloud account in Sonos",
+        "description": "Sonos plays SoundCloud through the account linked in the Sonos app. Two values address that account. They are read from a Sonos favorite that points at SoundCloud.\n\nFound on the speaker:\n- Account serial number (sn): {discovered_sn}\n- Account id: {discovered_account_id}\n\nIf a value was not found, add any SoundCloud track to My Sonos in the Sonos app and open this integration's options, or fill it in by hand.",
         "data": {
-          "service": "Music service"
+          "sn": "Account serial number (sn)",
+          "account_id": "Account id"
+        },
+        "data_description": {
+          "sn": "The number after sn= in the address of a SoundCloud favorite. 25 is used when none is found.",
+          "account_id": "The part between Svc40967- and -Token in a SoundCloud favorite's metadata, for example 1a2b3c4d. Without it tracks still play, but the speaker shows no title or artwork."
         }
-      },
-      "link": {
-        "title": "Link {service}",
-        "description": "1. Open this address in a browser: {url}\n2. Sign in to {service} and approve access. If you are asked for a code, enter: **{code}**\n3. Come back here and press Submit.\n\nThe link code is valid for a few minutes."
       }
     },
     "error": {
       "no_speaker": "Pick a Sonos speaker or enter its IP address.",
-      "cannot_connect": "Could not reach the Sonos speaker. Check the address and the Home Assistant log.",
-      "no_services": "The speaker did not report any music services.",
-      "unsupported_auth": "This music service does not use account linking, so this integration cannot sign in to it.",
-      "link_failed": "The music service refused to start linking. Some services only allow linking from the Sonos app. See the Home Assistant log for the service's answer.",
-      "link_not_completed": "Linking did not complete. Approve access in the browser first, then press Submit again. If it keeps failing, the service may only allow linking from the Sonos app. See the Home Assistant log for the service's answer."
+      "cannot_connect": "Could not reach the Sonos speaker. Check the address and the Home Assistant log."
     },
     "abort": {
-      "already_configured": "This music service is already linked for this Sonos household."
+      "already_configured": "This SoundCloud account is already set up.",
+      "already_in_progress": "Setup is already in progress.",
+      "authorize_url_timeout": "Timed out creating the SoundCloud sign-in address.",
+      "cannot_connect": "Signed in, but could not read your SoundCloud profile. See the Home Assistant log.",
+      "missing_configuration": "Sonos Music is not ready for sign-in. Restart Home Assistant and try again.",
+      "missing_credentials": "Add your SoundCloud app's client ID and secret under Settings, Devices & services, Application credentials first.",
+      "no_url_available": "No Home Assistant address is available for the sign-in redirect. See [the help page]({docs_url}).",
+      "oauth_error": "SoundCloud sent an invalid token.",
+      "oauth_failed": "SoundCloud did not hand out a token.",
+      "oauth_implementation_unavailable": "The SoundCloud application credentials are not available right now. Try again later.",
+      "oauth_timeout": "Timed out waiting for SoundCloud's token.",
+      "oauth_unauthorized": "SoundCloud refused the sign-in. Check the app's client ID, client secret and redirect URI.",
+      "reauth_successful": "Signed in again.",
+      "user_rejected_authorize": "Sign-in was refused: {error}",
+      "wrong_account": "That is a different SoundCloud account. Sign in with the account this entry was set up with."
+    },
+    "create_entry": {
+      "default": "Signed in to SoundCloud."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Sonos Music options",
+        "title": "SoundCloud account in Sonos",
+        "description": "The speaker was read again just now.\n\nFound on the speaker:\n- Account serial number (sn): {discovered_sn}\n- Account id: {discovered_account_id}\n\nChange the values below to override what was found.",
         "data": {
-          "sn": "Account serial number (sn)"
+          "sn": "Account serial number (sn)",
+          "account_id": "Account id"
         },
         "data_description": {
-          "sn": "The number Sonos gave this music service account in your household. Playback fails or uses the wrong account when it is wrong. Look for sn= in the address of a Sonos favorite from the same service."
+          "sn": "The number after sn= in the address of a SoundCloud favorite. Playback fails or uses the wrong account when it is wrong.",
+          "account_id": "The part between Svc40967- and -Token in a SoundCloud favorite's metadata. Without it tracks still play, but the speaker shows no title or artwork."
         }
       }
     }
