@@ -168,7 +168,28 @@ def _next_queue_position(coordinator: SoCo) -> int:
     return min(max(current, 0), coordinator.queue_size) + 1
 
 
-def _enqueue(coordinator: SoCo, track: PlayableTrack, position: int) -> int:
+def _end_queue_position(coordinator: SoCo) -> int:
+    """
+    Return the 1-based queue position right after the last track.
+
+    Appending is asked for with this explicit position, not with 0: with
+    shuffle on a speaker takes 0 as "after the current track", while it
+    honours an explicit position. 0 is returned, and the speaker left to
+    append its own way, only when the queue length cannot be read.
+    """
+    try:
+        size = coordinator.queue_size
+    except DISCOVERY_ERRORS:
+        _LOGGER.debug("Could not read the queue length", exc_info=True)
+        return 0
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        return 0
+    return size + 1
+
+
+def _enqueue(
+    coordinator: SoCo, track: PlayableTrack, position: int, *, as_next: bool
+) -> int:
     """Add one track to the queue (0 appends). Return where it landed."""
     response = coordinator.avTransport.AddURIToQueue(
         [
@@ -176,7 +197,7 @@ def _enqueue(coordinator: SoCo, track: PlayableTrack, position: int) -> int:
             ("EnqueuedURI", track.uri),
             ("EnqueuedURIMetaData", track.metadata),
             ("DesiredFirstTrackNumberEnqueued", position),
-            ("EnqueueAsNext", int(position != 0)),
+            ("EnqueueAsNext", int(as_next)),
         ],
         timeout=ENQUEUE_TIMEOUT,
     )
@@ -255,10 +276,12 @@ def play(soco: SoCo, tracks: Sequence[PlayableTrack], mode: str) -> dict[str, An
     Enqueue tracks on a speaker's group and optionally start the first.
 
     ``play_now`` and ``play_next`` insert right after the current track,
-    keeping the tracks in order; ``add_to_queue`` appends. Tracks go in one
-    by one. With ``play_now`` the first one starts as soon as it is queued,
-    before the rest follow. A track the speaker refuses is skipped, unless
-    it is the first: then nothing was done and the error is raised.
+    keeping the tracks in order; ``add_to_queue`` appends, at the explicit
+    position after the last track, each further track one behind the one
+    before. Tracks go in one by one. With ``play_now`` the first one starts
+    as soon as it is queued, before the rest follow. A track the speaker
+    refuses is skipped, unless it is the first: then nothing was done and
+    the error is raised.
 
     The reported queue position is the speaker's own answer to the enqueue
     call (``FirstTrackNumberEnqueued``), never a computed one. With shuffle
@@ -272,14 +295,18 @@ def play(soco: SoCo, tracks: Sequence[PlayableTrack], mode: str) -> dict[str, An
     group = soco.group
     coordinator = (group.coordinator if group is not None else None) or soco
     append = mode == MODE_ADD_TO_QUEUE
-    position = 0 if append else _next_queue_position(coordinator)
+    position = (
+        _end_queue_position(coordinator)
+        if append
+        else _next_queue_position(coordinator)
+    )
     before = _queue_uris(coordinator) if _shuffle_on(coordinator) else None
     first: int | None = None
     queued = 0
     failed: list[str] = []
     for track in tracks:
         try:
-            landed = _enqueue(coordinator, track, position)
+            landed = _enqueue(coordinator, track, position, as_next=not append)
         except SPEAKER_ERRORS:
             if first is None:
                 raise
@@ -289,6 +316,9 @@ def play(soco: SoCo, tracks: Sequence[PlayableTrack], mode: str) -> dict[str, An
         queued += 1
         if not append:
             position = landed + 1
+        elif position:
+            # The end moved one further; 0 keeps appending the speaker's way.
+            position += 1
         if first is None:
             first = landed
             if mode == MODE_PLAY_NOW:

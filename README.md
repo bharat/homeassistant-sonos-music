@@ -218,7 +218,7 @@ Request:
 - `mode` (default `play_now`):
   - `play_now`: insert after the current track and start playing it. The rest of the queue stays. This is what "Play Now" does in the Sonos app, and it is intended: the queue is not replaced or cleared, and when the new track ends the speaker carries on with what was queued after it.
   - `play_next`: insert after the current track without interrupting.
-  - `add_to_queue`: append to the end of the queue.
+  - `add_to_queue`: append to the end of the queue, with shuffle on as well.
 
 A playlist is added track by track, in order, up to 200 tracks. With `play_now` the first track starts as soon as it is queued, while the rest follow. Tracks this account cannot play in full are left out.
 
@@ -236,7 +236,7 @@ Response:
 }
 ```
 
-- `queue_position`: 1-based position in the queue of the first track that was added. It is what the speaker answered when the track was added, not a calculation. With shuffle on, a speaker was seen to answer with a number that is not where the track is in the queue, so in that case the integration reads the queue before and after and reports where the track really is. (With shuffle on, `add_to_queue` does not necessarily put the track last, and the queue is listed in the order the speaker gives it.)
+- `queue_position`: 1-based position in the queue of the first track that was added. It is what the speaker answered when the track was added, not a calculation. With shuffle on, a speaker was seen to answer with a number that is not where the track is in the queue, so in that case the integration reads the queue before and after and reports where the track really is. (The queue is listed in the order the speaker gives it.)
 - `queued`: how many tracks were added.
 - `skipped`: tracks of a playlist left out, because they are not playable or the speaker refused them.
 - `truncated`: `true` when a playlist had more than 200 tracks.
