@@ -893,8 +893,8 @@ async def test_entry_not_loaded(hass, hass_ws_client, loaded_entry):
         # Current track is 3 of 10: insert at 4.
         ("play_now", 4, True, True),
         ("play_next", 4, True, False),
-        # Position 0 appends; the fake speaker reports slot 11.
-        ("add_to_queue", 0, False, False),
+        # The queue has 10 tracks: append at the explicit position 11.
+        ("add_to_queue", 11, False, False),
     ],
 )
 async def test_play_track_modes(
@@ -922,7 +922,7 @@ async def test_play_track_modes(
         mode=mode,
     )
     assert response["success"], response
-    landed = position or 11
+    landed = position
     assert response["result"] == {
         "entity_id": PLAYER_ENTITY_ID,
         "item_id": "track:111",
@@ -1021,7 +1021,7 @@ async def test_play_escapes_metadata(
     assert coordinator.avTransport.AddURIToQueue.call_args_list == [
         enqueue_call(
             111,
-            0,
+            11,
             as_next=False,
             title="Tom &amp; Jerry &lt;3",
             artist='A "B" &amp; C',
@@ -1154,7 +1154,7 @@ async def test_play_track_not_found(
         ),
         (
             "add_to_queue",
-            [(1, 0, False), (3, 0, False), (4, 0, False)],
+            [(1, 11, False), (3, 12, False), (4, 13, False)],
             11,
             None,
         ),
@@ -1382,9 +1382,9 @@ async def test_play_reports_the_speakers_position_not_a_computed_one(
     [
         # The house test: appended with shuffle on, the speaker answered 2
         # and the track was somewhere else in the queue.
-        ("add_to_queue", 0, False, 2, 8, None),
+        ("add_to_queue", 11, False, 2, 8, None),
         # The speaker's answer and the queue agree.
-        ("add_to_queue", 0, False, 11, 11, None),
+        ("add_to_queue", 11, False, 11, 11, None),
         ("play_next", 4, True, 4, 4, None),
         ("play_now", 4, True, 4, 4, 3),
         # They disagree: report the queue, start what the speaker named.
@@ -1430,7 +1430,8 @@ async def test_play_with_shuffle_on_reports_where_the_track_is(
     assert coordinator.queue[lands_at - 1] == track_uri(111)
     assert len(coordinator.queue) == 11
 
-    # Insert after the current track (3 of 10) and ask to be played next.
+    # Insert after the current track (3 of 10) and ask to be played next, or
+    # append at the explicit end position.
     assert coordinator.avTransport.AddURIToQueue.call_args_list == [
         enqueue_call(111, position, as_next=as_next)
     ]
@@ -1514,6 +1515,183 @@ async def test_play_playlist_with_shuffle_on(
     assert response["result"]["queue_position"] == 8
     assert response["result"]["queued"] == 3
     assert coordinator.get_queue.call_count == 2
+
+
+async def test_add_to_queue_with_shuffle_on_goes_to_the_end(
+    hass, hass_ws_client, loaded_entry, aioclient_mock, sonos_player, coordinator
+):
+    """
+    The house test: 44 tracks, shuffle on, the current track is 43.
+
+    play_next goes to 44. add_to_queue then asks for the explicit position
+    46 (not 0, which a shuffling speaker takes as "after the current
+    track"), so the play_next track stays at 44.
+    """
+    coordinator.shuffle = True
+    coordinator.queue = [f"x-file-cifs://nas/music/{n}.mp3" for n in range(1, 45)]
+    coordinator.queue_size = 44
+    coordinator.get_current_track_info.return_value = {"playlist_position": "43"}
+    original = coordinator.avTransport.AddURIToQueue.side_effect
+
+    def shuffling_speaker(args, **kwargs):
+        # What the speaker did in the house: 0 means after the current track.
+        if not dict(args)["DesiredFirstTrackNumberEnqueued"]:
+            coordinator.lands_at = coordinator.reports = 44
+        return original(args, **kwargs)
+
+    coordinator.avTransport.AddURIToQueue.side_effect = shuffling_speaker
+    aioclient_mock.get(f"{API}/tracks/soundcloud:tracks:111", json=api_track(111))
+    aioclient_mock.get(f"{API}/tracks/soundcloud:tracks:222", json=api_track(222))
+
+    async def play(item_id, mode):
+        response = await _call(
+            hass,
+            hass_ws_client,
+            "play",
+            entry_id=loaded_entry.entry_id,
+            entity_id=PLAYER_ENTITY_ID,
+            item_id=item_id,
+            mode=mode,
+        )
+        assert response["success"], response
+        return response["result"]["queue_position"]
+
+    assert await play("track:111", "play_next") == 44
+    coordinator.queue_size = 45
+    assert await play("track:222", "add_to_queue") == 46
+
+    assert coordinator.avTransport.AddURIToQueue.call_args_list == [
+        enqueue_call(111, 44, as_next=True),
+        enqueue_call(222, 46, as_next=False),
+    ]
+    assert coordinator.queue[43:] == [
+        track_uri(111),
+        "x-file-cifs://nas/music/44.mp3",
+        track_uri(222),
+    ]
+    coordinator.play_from_queue.assert_not_called()
+    assert not any(coordinator.on_event_loop)
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+async def test_add_playlist_to_queue_keeps_order_at_the_end(
+    hass,
+    hass_ws_client,
+    loaded_entry,
+    aioclient_mock,
+    sonos_player,
+    coordinator,
+    shuffle,
+):
+    """Each track of a playlist goes one behind the one before, at the end."""
+    coordinator.shuffle = shuffle
+    aioclient_mock.get(
+        f"{API}/playlists/soundcloud:playlists:9/tracks",
+        json={"collection": [api_track(1), api_track(2), api_track(3)]},
+    )
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "play",
+        entry_id=loaded_entry.entry_id,
+        entity_id=PLAYER_ENTITY_ID,
+        item_id="playlist:9",
+        mode="add_to_queue",
+    )
+    assert response["success"], response
+    assert response["result"]["queue_position"] == 11
+    assert response["result"]["queued"] == 3
+    assert coordinator.avTransport.AddURIToQueue.call_args_list == [
+        enqueue_call(1, 11, as_next=False),
+        enqueue_call(2, 12, as_next=False),
+        enqueue_call(3, 13, as_next=False),
+    ]
+    assert coordinator.queue[10:] == [track_uri(1), track_uri(2), track_uri(3)]
+    assert not any(coordinator.on_event_loop)
+
+
+async def test_add_playlist_to_queue_skips_a_refused_track(
+    hass, hass_ws_client, loaded_entry, aioclient_mock, sonos_player, coordinator
+):
+    """A refused track leaves no gap: the next one takes its end position."""
+    aioclient_mock.get(
+        f"{API}/playlists/soundcloud:playlists:9/tracks",
+        json={"collection": [api_track(1), api_track(2), api_track(3)]},
+    )
+    original = coordinator.avTransport.AddURIToQueue.side_effect
+
+    refusal = SoCoUPnPException("UPnP Error 800", "800", "<xml/>")
+
+    def refuse_second(args, **kwargs):
+        if "tracks%3a2?" in dict(args)["EnqueuedURI"]:
+            raise refusal
+        return original(args, **kwargs)
+
+    coordinator.avTransport.AddURIToQueue.side_effect = refuse_second
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "play",
+        entry_id=loaded_entry.entry_id,
+        entity_id=PLAYER_ENTITY_ID,
+        item_id="playlist:9",
+        mode="add_to_queue",
+    )
+    assert response["success"], response
+    assert response["result"]["queued"] == 2
+    assert response["result"]["skipped"] == 1
+    positions = [
+        dict(c.args[0])["DesiredFirstTrackNumberEnqueued"]
+        for c in coordinator.avTransport.AddURIToQueue.call_args_list
+    ]
+    assert positions == [11, 12, 12]
+    assert coordinator.queue[10:] == [track_uri(1), track_uri(3)]
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+@pytest.mark.parametrize("queue_size", [OSError("no answer"), None])
+async def test_add_to_queue_without_queue_length_falls_back_to_append(
+    hass,
+    hass_ws_client,
+    loaded_entry,
+    aioclient_mock,
+    sonos_player,
+    coordinator,
+    shuffle,
+    queue_size,
+):
+    """A queue length that cannot be read leaves appending to the speaker (0)."""
+    coordinator.shuffle = shuffle
+    if isinstance(queue_size, Exception):
+        del coordinator.queue_size
+        type(coordinator).queue_size = PropertyMock(side_effect=queue_size)
+    else:
+        coordinator.queue_size = queue_size
+    # The fake speaker's own append goes behind its ten tracks.
+    coordinator.avTransport.AddURIToQueue.side_effect = lambda args, **_: (
+        coordinator.queue.append(dict(args)["EnqueuedURI"])
+        or {"FirstTrackNumberEnqueued": str(len(coordinator.queue))}
+    )
+    aioclient_mock.get(
+        f"{API}/playlists/soundcloud:playlists:9/tracks",
+        json={"collection": [api_track(1), api_track(2)]},
+    )
+    response = await _call(
+        hass,
+        hass_ws_client,
+        "play",
+        entry_id=loaded_entry.entry_id,
+        entity_id=PLAYER_ENTITY_ID,
+        item_id="playlist:9",
+        mode="add_to_queue",
+    )
+    assert response["success"], response
+    assert response["result"]["queue_position"] == 11
+    assert response["result"]["queued"] == 2
+    assert coordinator.avTransport.AddURIToQueue.call_args_list == [
+        enqueue_call(1, 0, as_next=False),
+        enqueue_call(2, 0, as_next=False),
+    ]
 
 
 async def test_play_position_is_clamped_to_queue(
