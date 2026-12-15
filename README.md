@@ -8,7 +8,7 @@ It talks to the music service the same way a Sonos controller does (SMAPI), thro
 
 ## Requirements
 
-- Home Assistant 2026.12.0 or newer. The integration pins the same soco version as Home Assistant's own Sonos integration (`soco==0.32.5`), so the two never fight over the library.
+- Home Assistant 2026.12.0 or newer. The integration requires soco 0.32.5 or newer, the library Home Assistant's own Sonos integration ships, and uses whatever version Home Assistant has installed, so the two never fight over it.
 - A Sonos system with the music service already added in the Sonos app.
 - The Sonos integration is optional. With it, you can pick a speaker from a list and play on its media players. Without it, enter a speaker's IP address during setup.
 
