@@ -20,6 +20,7 @@ So search and library moved to SoundCloud's own API with the user's own sign-in,
 - **Speaker client** (`client.py`): every blocking soco call: connecting, reading favorites, enqueueing.
 - **Player lookup** (`player.py`): maps a `media_player` entity to a soco speaker.
 - **WebSocket commands** (`websocket.py`): `sonos_music/info`, `search`, `browse`, `play`.
+- **Recently played** (`history.py`): the play history of an entry in a `Store`, and the listener that records SoundCloud tracks seen playing on Sonos media players.
 - **Diagnostics** (`diagnostics.py`): entry details with tokens redacted.
 
 ## Data flow
@@ -33,6 +34,12 @@ card --sonos_music/play(item_id, entity_id, mode)--> websocket.py
         metadata.py: URI + DIDL per track
         player.py: entity -> soco speaker
         executor, client.py: group coordinator, AddURIToQueue per track [+ play_from_queue]
+        history.py: the track or playlist goes to the top of recently played (Store)
+
+Sonos media player state (playing, media_content_id with sid=160) --> history.py
+        api.py: the track, once --> top of recently played (Store)
+
+card --sonos_music/browse(recent)--> websocket.py --> history.py (no SoundCloud call)
 ```
 
 SoundCloud is reached over the internet with the user's token. The speaker is reached on the LAN. The speaker fetches the audio itself, through the SoundCloud account linked in the Sonos app; Home Assistant never proxies it and the user's API token never reaches the speaker.
@@ -85,6 +92,12 @@ DIDL: <DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/"
 **A user is a playlists folder plus uploads.** `/users/<urn>/tracks` lists what a user uploaded. A profile that shows only reposts and playlists has no uploads, and the public API has no reposts endpoint, so such a user came back empty. The first page of `user:<id>` therefore starts with a `container` item `user:<id>:playlists` (served by `/users/<urn>/playlists`), unless the user object says `playlist_count` is 0. That costs one extra request (`/users/<urn>`) on the first page only.
 
 **Tracks are not filtered, they are marked.** Requests ask for `access=playable,preview,blocked` so that a track the account cannot play in full is listed with `can_play: false` and a reason instead of missing without explanation.
+
+**Recently played is kept in the house.** The public API has no play history (it is only in SoundCloud's private API), and a track played through the Sonos link may not reach the account's history at all. So each entry keeps its own list in a `Store` named after the entry id: newest first, each id once, at most 50, written on every change and deleted with the entry. Items are stored in the shape `browse` returns, so the `recent` node is served from memory and an item plays like any other. `recent` is handled in `websocket.py` before the API client is asked, and is listed under `root` so a card needs no change to show it.
+
+**A play command records what was asked for, once.** A track is recorded as the item its API answer maps to (the answer `play` fetches anyway). A playlist is recorded as the playlist, which takes one more request because `play` only reads its tracks; when that request fails the playlist still plays and is just not recorded. Every mode records, also `play_next` and `add_to_queue`: the command is the user's choice of the item, and the listener below moves a queued track to the top again when the speaker gets to it.
+
+**Tracks seen on a speaker are recorded too, with three guards.** A listener on `media_player` states records a SoundCloud track (`sid=160` and a `soundcloud:tracks:<id>` reference in `media_content_id`) when a media player of the Sonos integration is playing it. All Sonos media players are watched, not one: an entry stores a speaker's address for discovery but no entity, the account link is the household's, and `play` accepts any of them. The guards: a track is acted on only when it differs from the last one seen on that entity (position updates and pause and resume change nothing); a track already at the top is skipped (the card just played it, or another member of the group reported it first); and the tracks this integration queued as part of a playlist are skipped, so the playlist stays one entry while the speaker works through it. That last set is in memory only (the newest 1000 track ids), so after a restart the rest of a playlist still in the queue is recorded track by track. A seen track is looked up at SoundCloud once to get the same item shape; without an answer, the title, artist and duration from the media player's state are stored and the artwork is left out (the state's picture is a signed, short-lived Home Assistant URL).
 
 **Options are read on every use.** There is no reload on options change. An update listener would also fire on every token refresh (the token is entry data) and reload the entry about once an hour.
 

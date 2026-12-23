@@ -64,6 +64,8 @@ ROOT_ITEM_ID: Final = "root"
 LIKES_ITEM_ID: Final = "likes"
 PLAYLISTS_ITEM_ID: Final = "playlists"
 FOLLOWINGS_ITEM_ID: Final = "followings"
+# Recently played is kept by the integration, not by SoundCloud.
+RECENT_ITEM_ID: Final = "recent"
 # The playlists of a user are the folder user:<id>:playlists.
 USER_PLAYLISTS_SUFFIX: Final = "playlists"
 
@@ -73,6 +75,12 @@ MAX_LIMIT: Final = 50
 API_MAX_LIMIT: Final = 200
 # A playlist is enqueued track by track. Stop after this many.
 MAX_PLAYLIST_TRACKS: Final = 200
+
+# How many recently played items are kept.
+MAX_RECENT_ITEMS: Final = 50
+# How many tracks queued from playlists are remembered, so that they are not
+# recorded one by one when a speaker gets to them.
+MAX_SUPPRESSED_TRACKS: Final = 1000
 
 # One AddURIToQueue call. The speaker asks the service about the track first.
 ENQUEUE_TIMEOUT: Final = 30
