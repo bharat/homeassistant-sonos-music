@@ -21,6 +21,8 @@ from .api import (
     InvalidItemError,
     SoundCloudAuthError,
     SoundCloudError,
+    map_playlist,
+    map_track,
     numeric_id,
     parse_item_id,
     track_artist,
@@ -48,6 +50,7 @@ from .const import (
     MAX_PLAYLIST_TRACKS,
     MODE_PLAY_NOW,
     PLAY_MODES,
+    RECENT_ITEM_ID,
     ROOT_ITEM_ID,
     SEARCH_CATEGORIES,
     SERVICE_NAME,
@@ -196,8 +199,21 @@ async def ws_search(
 async def ws_browse(
     hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
 ) -> None:
-    """Browse the signed-in user's library, a playlist or a user's tracks."""
+    """Browse the library, a playlist, a user's tracks or the recently played."""
     if (data := _async_get_data(hass, connection, msg)) is None:
+        return
+    if msg["item_id"] == RECENT_ITEM_ID:
+        # Kept by the integration: no SoundCloud call, and never a next page.
+        items = data.recent.items[: msg["limit"]]
+        connection.send_result(
+            msg["id"],
+            {
+                "item_id": RECENT_ITEM_ID,
+                "count": len(items),
+                "items": items,
+                "next_href": None,
+            },
+        )
         return
     try:
         page = await data.api.async_browse(
@@ -233,19 +249,20 @@ def _playable(
 
 async def _async_tracks_to_play(
     data: SonosMusicData, item_id: str
-) -> tuple[list[PlayableTrack], int, bool]:
+) -> tuple[list[PlayableTrack], int, bool, dict[str, Any] | None]:
     """
     Resolve an item id to the tracks to enqueue.
 
     Returns the playable tracks, how many were left out because they cannot
-    be played in full, and whether a playlist was cut off at the cap.
+    be played in full, whether a playlist was cut off at the cap, and for a
+    single track its item for the recently played list.
     """
     kind, numeric = parse_item_id(item_id, ITEM_TYPE_TRACK, ITEM_TYPE_PLAYLIST)
     if kind == ITEM_TYPE_TRACK:
         raw = await data.api.async_track(numeric)
         if unplayable_reason(raw) is not None:
-            return [], 1, False
-        return [_playable(data, raw, numeric)], 0, False
+            return [], 1, False, None
+        return [_playable(data, raw, numeric)], 0, False, map_track(raw)
 
     raws, truncated = await data.api.async_playlist_tracks(numeric, MAX_PLAYLIST_TRACKS)
     tracks: list[PlayableTrack] = []
@@ -253,7 +270,37 @@ async def _async_tracks_to_play(
         track_id = numeric_id(raw, "tracks")
         if track_id is not None and unplayable_reason(raw) is None:
             tracks.append(_playable(data, raw, track_id))
-    return tracks, len(raws) - len(tracks), truncated
+    return tracks, len(raws) - len(tracks), truncated, None
+
+
+async def _async_record_played(
+    data: SonosMusicData,
+    item_id: str,
+    track_item: dict[str, Any] | None,
+    queued: list[PlayableTrack],
+) -> None:
+    """
+    Put what was just played at the top of the recently played list.
+
+    A track is recorded as the item its API answer maps to. A playlist is
+    recorded once, as the playlist, which costs one more API request; its
+    tracks are remembered so that they do not follow one by one when the
+    speaker gets to them. Failing here never fails the play command.
+    """
+    kind, numeric = parse_item_id(item_id, ITEM_TYPE_TRACK, ITEM_TYPE_PLAYLIST)
+    item = track_item
+    if kind == ITEM_TYPE_PLAYLIST:
+        data.recent.async_suppress_tracks(track.track_id for track in queued)
+        try:
+            item = map_playlist(await data.api.async_playlist(numeric))
+        except SoundCloudError as err:
+            _LOGGER.debug("Could not look up %s for recently played: %s", item_id, err)
+            return
+    else:
+        data.recent.async_unsuppress_track(numeric)
+    # The id asked for is the one recorded, whatever the answer calls itself.
+    if item is not None:
+        await data.recent.async_record({**item, "id": item_id})
 
 
 @websocket_api.websocket_command(
@@ -278,7 +325,9 @@ async def ws_play(
         connection.send_error(msg["id"], ERR_PLAYER_NOT_FOUND, str(err))
         return
     try:
-        tracks, skipped, truncated = await _async_tracks_to_play(data, msg["item_id"])
+        tracks, skipped, truncated, track_item = await _async_tracks_to_play(
+            data, msg["item_id"]
+        )
     except SoundCloudError as err:
         _async_send_api_error(connection, msg, err)
         return
@@ -297,6 +346,7 @@ async def ws_play(
             msg["id"], ERR_PLAY_FAILED, f"{type(err).__name__}: {err}"
         )
         return
+    await _async_record_played(data, msg["item_id"], track_item, tracks)
     connection.send_result(
         msg["id"],
         {

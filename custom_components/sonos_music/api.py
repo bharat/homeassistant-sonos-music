@@ -41,6 +41,7 @@ from .const import (
     REASON_BLOCKED,
     REASON_NOT_STREAMABLE,
     REASON_PREVIEW_ONLY,
+    RECENT_ITEM_ID,
     ROOT_ITEM_ID,
     USER_PLAYLISTS_SUFFIX,
 )
@@ -247,6 +248,7 @@ def root_items() -> list[dict[str, Any]]:
         _container(LIKES_ITEM_ID, "Likes"),
         _container(PLAYLISTS_ITEM_ID, "Playlists"),
         _container(FOLLOWINGS_ITEM_ID, "Following"),
+        _container(RECENT_ITEM_ID, "Recently played"),
     ]
 
 
@@ -484,6 +486,17 @@ class SoundCloudApi:
         )
         if not isinstance(body, dict):
             msg = "SoundCloud sent an unexpected answer for a track"
+            raise SoundCloudError(msg)
+        return body
+
+    async def async_playlist(self, playlist_id: str) -> dict[str, Any]:
+        """Return one playlist as the API describes it, without its tracks."""
+        body = await self._async_get(
+            URL(f"{API_BASE}/playlists/soundcloud:playlists:{playlist_id}"),
+            {"show_tracks": "false"},
+        )
+        if not isinstance(body, dict):
+            msg = "SoundCloud sent an unexpected answer for a playlist"
             raise SoundCloudError(msg)
         return body
 

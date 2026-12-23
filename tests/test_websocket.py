@@ -143,6 +143,12 @@ def enqueue_call(track_id, position, *, as_next, **didl):
     )
 
 
+@pytest.fixture(autouse=True)
+def playlist_lookup(aioclient_mock):
+    """Answer the lookup that describes a played playlist for recently played."""
+    aioclient_mock.get(f"{API}/playlists/soundcloud:playlists:9", json=API_PLAYLIST)
+
+
 async def _call(hass, hass_ws_client, msg_type, **params):
     client = await hass_ws_client(hass)
     await client.send_json_auto_id({"type": f"sonos_music/{msg_type}", **params})
@@ -617,14 +623,14 @@ async def test_api_rejecting_token_is_auth_failed_with_reauth(
 async def test_browse_root_by_default(
     hass, hass_ws_client, loaded_entry, aioclient_mock
 ):
-    """Root lists the three library folders without calling SoundCloud."""
+    """Root lists the library folders without calling SoundCloud."""
     response = await _call(
         hass, hass_ws_client, "browse", entry_id=loaded_entry.entry_id
     )
     assert response["success"]
     result = response["result"]
     assert result["item_id"] == "root"
-    assert result["count"] == 3
+    assert result["count"] == 4
     assert result["next_href"] is None
     assert [
         (item["id"], item["title"], item["item_type"], item["can_browse"])
@@ -633,6 +639,7 @@ async def test_browse_root_by_default(
         ("likes", "Likes", "container", True),
         ("playlists", "Playlists", "container", True),
         ("followings", "Following", "container", True),
+        ("recent", "Recently played", "container", True),
     ]
     assert not any(item["can_play"] for item in result["items"])
     assert aioclient_mock.call_count == 0
@@ -1267,8 +1274,9 @@ async def test_play_playlist_follows_pages_and_caps_at_200(
     assert response["result"]["queued"] == 200
     assert response["result"]["truncated"] is True
     assert coordinator.avTransport.AddURIToQueue.call_count == 200
-    # Two pages were enough; the third was never asked for.
-    assert aioclient_mock.call_count == 2
+    # Two pages were enough; the third was never asked for. The one request
+    # after them describes the playlist for the recently played list.
+    assert aioclient_mock.call_count == 3
     last = dict(coordinator.avTransport.AddURIToQueue.call_args.args[0])
     assert last["EnqueuedURI"] == track_uri(199)
 

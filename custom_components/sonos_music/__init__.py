@@ -31,6 +31,7 @@ from .const import (
     SOURCE_DISCOVERED,
     SOURCE_MANUAL,
 )
+from .history import RecentlyPlayed
 from .websocket import async_register_commands
 
 if TYPE_CHECKING:
@@ -55,6 +56,7 @@ class SonosMusicData:
 
     api: SoundCloudApi
     entry: SonosMusicConfigEntry
+    recent: RecentlyPlayed
 
     @property
     def sn(self) -> int:
@@ -129,7 +131,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: SonosMusicConfigEntry) -
         msg = "Could not refresh the SoundCloud login"
         raise ConfigEntryNotReady(msg) from err
 
-    entry.runtime_data = SonosMusicData(api=SoundCloudApi(hass, session), entry=entry)
+    api = SoundCloudApi(hass, session)
+    recent = RecentlyPlayed(hass, entry.entry_id)
+    await recent.async_load()
+    recent.async_watch_players(entry, api)
+    entry.runtime_data = SonosMusicData(api=api, entry=entry, recent=recent)
     return True
 
 
@@ -137,5 +143,10 @@ async def async_unload_entry(
     hass: HomeAssistant,  # noqa: ARG001
     entry: SonosMusicConfigEntry,  # noqa: ARG001
 ) -> bool:
-    """Unload a config entry. Nothing is held open."""
+    """Unload a config entry. The entry's own unload callbacks do the work."""
     return True
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: SonosMusicConfigEntry) -> None:
+    """Delete the recently played list of a removed entry."""
+    await RecentlyPlayed(hass, entry.entry_id).async_remove()

@@ -97,7 +97,7 @@ Search and browse return items in one shape:
 }
 ```
 
-- `id`: `track:<id>`, `playlist:<id>` or `user:<id>` (SoundCloud's numeric ids), one of the fixed folders `likes`, `playlists`, `followings`, or a user's playlists folder `user:<id>:playlists`. Pass it to `browse` (when `can_browse`) or `play` (when `can_play`).
+- `id`: `track:<id>`, `playlist:<id>` or `user:<id>` (SoundCloud's numeric ids), one of the fixed folders `likes`, `playlists`, `followings`, `recent`, or a user's playlists folder `user:<id>:playlists`. Pass it to `browse` (when `can_browse`) or `play` (when `can_play`).
 - `artist`: for a track, its artist metadata when the uploader filled it in, otherwise the uploader's name. For a playlist, its owner. `null` for users and folders.
 - `album_art_uri`: SoundCloud's artwork in the 500 by 500 size. A track without artwork gets its uploader's avatar. `null` when there is none.
 - `duration`: seconds, or `null`.
@@ -178,15 +178,21 @@ Request (`item_id` defaults to `root`; `limit` and `next_href` as in search):
 
 | `item_id` | Lists |
 |---|---|
-| `root` | the three folders below |
+| `root` | the four folders below |
 | `likes` | tracks you liked |
 | `playlists` | your playlists |
 | `followings` | users you follow |
+| `recent` | what was played recently, newest first (tracks and playlists) |
 | `playlist:<id>` | the tracks of a playlist |
 | `user:<id>` | a `Playlists` folder (`user:<id>:playlists`), then the tracks the user uploaded |
 | `user:<id>:playlists` | the public playlists of a user |
 
 **Browsing a user.** Many SoundCloud profiles show only reposts and playlists: the user uploaded nothing, so their list of tracks is empty. SoundCloud's API has no list of a user's reposts. So that such a user is not an empty view, the first page of `user:<id>` starts with one item of `item_type` `container`, titled `Playlists`, with the id `user:<id>:playlists`; browse it to get the user's playlists (items of type `playlist`, which can be played and browsed). The folder is left out when SoundCloud says the user has no public playlists, and it is not repeated on later pages. It comes on top of `limit`, so the first page can hold `limit` + 1 items. A user with no uploads and no playlists is an empty list.
+
+**Recently played.** SoundCloud's public API has no play history, so the integration keeps its own, in Home Assistant's storage (it survives a restart and is deleted with the entry). `recent` lists it without calling SoundCloud: at most 50 items, newest first, each item once (playing something again moves it to the top), and `next_href` is always `null`. The items are tracks and playlists in the usual shape, as they were when they were played, so they can be passed straight to `play`. Two things add to the list:
+
+- A `sonos_music/play` command that succeeded, in any mode. A track is recorded as that track. A playlist is recorded once, as the playlist, not track by track.
+- A SoundCloud track that starts playing on any media player of the Sonos integration (its `media_content_id` is a track address with `sid=160`), for example one started from the Sonos app or a Sonos favorite. It is looked up at SoundCloud once (one API request); if that fails, the title, artist and duration the media player reports are stored, without artwork. A track that is already at the top of the list, or that this integration queued as part of a playlist, is not added.
 
 Response:
 
@@ -264,7 +270,7 @@ Failed commands use Home Assistant's standard error reply, `{"success": false, "
 - **Go+ catalog.** Tracks the API reports as preview-only for the signed-in account (typically the Go+ catalog) show up with `can_play: false` and are not sent to the speaker. The same goes for recommendations built on that catalog.
 - **No recommendations.** Stations, "related tracks", charts and the home feed are not part of this integration.
 - **SoundCloud only.** The address and metadata formats are SoundCloud's. Other Sonos music services are not supported.
-- **Rate limits.** SoundCloud limits API apps (see [its documentation](https://developers.soundcloud.com/docs/api/rate-limits)). Playing a track costs one API request; playing a playlist costs one per 200 tracks.
+- **Rate limits.** SoundCloud limits API apps (see [its documentation](https://developers.soundcloud.com/docs/api/rate-limits)). Playing a track costs one API request; playing a playlist costs one per 200 tracks, plus one for its entry in the recently played list. A SoundCloud track started outside this integration costs one when it is added to that list.
 - **Large playlists** are cut off at 200 tracks, and adding that many takes a while because each track is a separate request to the speaker.
 
 ## What still needs a house test
@@ -279,6 +285,7 @@ Covered by unit tests with a mocked speaker and a mocked SoundCloud API, but not
 - `queue_position` with shuffle on, in all three play modes, against the queue as the Sonos app shows it. For the record, note the speaker's raw `FirstTrackNumberEnqueued` (debug log) next to it.
 - `play_now` and `play_next` with shuffle on while the current track is far from the top of the queue: the new track must be the next one played.
 - Browsing a followed user who has only reposts and playlists: a `Playlists` folder that opens.
+- Recently played: after a few tracks and a playlist played from the card, the list in the right order after a Home Assistant restart; a playlist that stays one entry while the speaker works through its tracks; and whether a track started from the Sonos app shows up (that depends on the address the Sonos integration reports in `media_content_id` for it).
 - Whether a track the API calls `playable` always plays through the Sonos-linked account, and the other way around.
 
 ## Diagnostics
