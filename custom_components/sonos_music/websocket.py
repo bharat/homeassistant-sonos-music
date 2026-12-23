@@ -217,11 +217,11 @@ async def ws_spotify_search(
     try:
         result = await async_spotify_search(
             hass,
-            msg.get("spotify_entry_id"),
-            msg["category"],
-            msg["query"],
-            msg["limit"],
-            msg.get("next"),
+            entry_id=msg.get("spotify_entry_id"),
+            category=msg["category"],
+            query=msg["query"],
+            limit=msg["limit"],
+            token=msg.get("next"),
         )
     except SpotifySearchError as err:
         _LOGGER.debug("Spotify search failed", exc_info=err)

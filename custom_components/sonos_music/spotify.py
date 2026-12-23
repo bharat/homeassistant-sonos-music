@@ -206,6 +206,7 @@ def _map_item(
 
 async def async_spotify_search(  # noqa: PLR0913
     hass: HomeAssistant,
+    *,
     entry_id: str | None,
     category: str,
     query: str,
