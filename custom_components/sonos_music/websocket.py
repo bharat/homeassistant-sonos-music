@@ -54,9 +54,12 @@ from .const import (
     ROOT_ITEM_ID,
     SEARCH_CATEGORIES,
     SERVICE_NAME,
+    SPOTIFY_CATEGORIES,
+    SPOTIFY_DEFAULT_LIMIT,
 )
 from .metadata import PlayableTrack, playable_track
 from .player import PlayerNotFoundError, async_resolve_soco
+from .spotify import SpotifySearchError, async_spotify_search
 
 if TYPE_CHECKING:
     from homeassistant.components.websocket_api import ActiveConnection
@@ -78,6 +81,7 @@ def async_register_commands(hass: HomeAssistant) -> None:
     """Register the WebSocket commands."""
     websocket_api.async_register_command(hass, ws_info)
     websocket_api.async_register_command(hass, ws_search)
+    websocket_api.async_register_command(hass, ws_spotify_search)
     websocket_api.async_register_command(hass, ws_browse)
     websocket_api.async_register_command(hass, ws_play)
 
@@ -185,6 +189,45 @@ async def ws_search(
             "next_href": page.next_href,
         },
     )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "sonos_music/spotify_search",
+        vol.Required("query"): vol.All(str, vol.Length(min=1)),
+        vol.Optional("category", default=CATEGORY_TRACKS): vol.In(SPOTIFY_CATEGORIES),
+        vol.Optional("limit", default=SPOTIFY_DEFAULT_LIMIT): vol.All(
+            int, vol.Range(min=1, max=MAX_LIMIT)
+        ),
+        vol.Optional("next"): str,
+        vol.Optional("spotify_entry_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_spotify_search(
+    hass: HomeAssistant, connection: ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """
+    Search Spotify through Home Assistant's Spotify integration.
+
+    Needs no Sonos Music entry. The items carry the ids and types of the
+    Spotify media browser, so they are played with media_player.play_media
+    and opened with media_player/browse_media, not with sonos_music/play.
+    """
+    try:
+        result = await async_spotify_search(
+            hass,
+            msg.get("spotify_entry_id"),
+            msg["category"],
+            msg["query"],
+            msg["limit"],
+            msg.get("next"),
+        )
+    except SpotifySearchError as err:
+        _LOGGER.debug("Spotify search failed", exc_info=err)
+        connection.send_error(msg["id"], err.code, str(err))
+        return
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(

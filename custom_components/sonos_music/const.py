@@ -55,6 +55,23 @@ CATEGORY_PLAYLISTS: Final = "playlists"
 CATEGORY_USERS: Final = "users"
 SEARCH_CATEGORIES: Final = (CATEGORY_TRACKS, CATEGORY_PLAYLISTS, CATEGORY_USERS)
 
+# Spotify search goes through Home Assistant's Spotify integration. Items are
+# named as that integration names them in the media browser.
+SPOTIFY_DOMAIN: Final = "spotify"
+SPOTIFY_MEDIA_PREFIX: Final = "spotify://"
+# Search category to Spotify's object type.
+SPOTIFY_CATEGORIES: Final = {
+    "tracks": "track",
+    "playlists": "playlist",
+    "albums": "album",
+    "artists": "artist",
+}
+# Spotify caps a search page at 10 items for apps in development mode, which
+# is what a user's own app is.
+SPOTIFY_DEFAULT_LIMIT: Final = 10
+# Spotify serves no search results beyond this offset.
+SPOTIFY_MAX_OFFSET: Final = 1000
+
 ITEM_TYPE_TRACK: Final = "track"
 ITEM_TYPE_PLAYLIST: Final = "playlist"
 ITEM_TYPE_USER: Final = "user"
@@ -101,3 +118,4 @@ ERR_INVALID_ITEM: Final = "invalid_item"
 ERR_NOT_PLAYABLE: Final = "not_playable"
 ERR_PLAYER_NOT_FOUND: Final = "player_not_found"
 ERR_PLAY_FAILED: Final = "play_failed"
+ERR_MULTIPLE_ENTRIES: Final = "multiple_entries"

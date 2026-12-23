@@ -76,7 +76,7 @@ Config entries of the first version cannot be converted (they hold no SoundCloud
 
 ## WebSocket API
 
-All commands need a signed-in Home Assistant user (not an admin). `entry_id` is the config entry id. From a card, send them with `hass.callWS({...})` or `hass.connection.sendMessagePromise({...})`.
+All commands need a signed-in Home Assistant user (not an admin). `entry_id` is the config entry id (`sonos_music/spotify_search` takes none). From a card, send them with `hass.callWS({...})` or `hass.connection.sendMessagePromise({...})`.
 
 ### Item shape
 
@@ -168,6 +168,80 @@ Response:
 
 **Paging.** `next_href` is SoundCloud's link to the next page, or `null` on the last page. To get the next page, send the same request again with `"next_href": "<the value>"` added. There is no total count. An `offset` (integer, default 0) is also accepted for a first request, but SoundCloud has deprecated it; prefer `next_href`. Only links to `https://api.soundcloud.com` are accepted.
 
+### sonos_music/spotify_search
+
+Searches Spotify through Home Assistant's own [Spotify integration](https://www.home-assistant.io/integrations/spotify), which must be set up and loaded. Sonos Music has no Spotify login of its own and asks for none: the search is sent with the client the Spotify integration already holds. The command takes no Sonos Music `entry_id` and works without a Sonos Music entry.
+
+Request (`category` is `tracks` (default), `playlists`, `albums` or `artists`; `limit` defaults to 10, at most 50; `spotify_entry_id` is optional):
+
+```json
+{
+  "type": "sonos_music/spotify_search",
+  "query": "daft punk",
+  "category": "tracks",
+  "limit": 10,
+  "spotify_entry_id": "01JSPOTIFYEXAMPLE"
+}
+```
+
+Response:
+
+```json
+{
+  "spotify_entry_id": "01JSPOTIFYEXAMPLE",
+  "category": "tracks",
+  "query": "daft punk",
+  "count": 10,
+  "items": [
+    {
+      "id": "spotify://01jspotifyexample/spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+      "type": "spotify://track",
+      "uri": "spotify:track:4uLU6hMCjMI75M1A2tKUQC",
+      "title": "Song title",
+      "artist": "Artist A, Artist B",
+      "album_art_uri": "https://i.scdn.co/image/...",
+      "duration": 215,
+      "item_type": "track",
+      "can_play": true,
+      "can_browse": false,
+      "permalink_url": "https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC",
+      "album": "Album title",
+      "album_id": "spotify://01jspotifyexample/spotify:album:2noRn2Aes5aoNVsU6iWThc",
+      "track_number": 3
+    }
+  ],
+  "next": "10",
+  "total": 321
+}
+```
+
+**Items are the Spotify media browser's, not SoundCloud's.** `id` and `type` are exactly the `media_content_id` and `media_content_type` that Home Assistant's Spotify integration gives the same item in the media browser:
+
+| `item_type` | `id` | `type` |
+|---|---|---|
+| `track` | `spotify://<entry>/spotify:track:<id>` | `spotify://track` |
+| `playlist` | `spotify://<entry>/spotify:playlist:<id>` | `spotify://playlist` |
+| `album` | `spotify://<entry>/spotify:album:<id>` | `spotify://album` |
+| `artist` | `spotify://<entry>/spotify:artist:<id>` | `spotify://artist` |
+
+So play an item with `media_player.play_media` on the Sonos player (`media_content_id` = `id`, `media_content_type` = `type`), and open a playlist, album or artist with `media_player/browse_media` using the same two values. Do not pass these ids to `sonos_music/play` or `sonos_music/browse`; those are for SoundCloud. `<entry>` is the Spotify entry id in lower case, which is how the media browser writes it in the ids of everything below its root.
+
+The other fields follow the [item shape](#item-shape) where they apply:
+
+- `uri`: the plain Spotify URI.
+- `artist`: a track's or album's artists, joined with a comma. For a playlist, its owner. `null` for an artist.
+- `album_art_uri`: the largest image Spotify lists. For a track, its album's cover. `null` when there is none.
+- `duration`: seconds for a track, otherwise `null`.
+- `can_play` is always `true`; `can_browse` is `true` for everything but a track. There is no `reason`.
+- `permalink_url`: the item's page on open.spotify.com.
+- Tracks only: `album` (title), `album_id` (the album in the same form as `id`, with the type `spotify://album`, for a card that wants to queue the album and jump to the track) and `track_number` (the position on its disc). Each can be `null`.
+
+**Choosing the Spotify entry.** Without `spotify_entry_id` the one loaded entry of the Spotify integration is used; the response says which. With more than one loaded entry the command fails with `multiple_entries` until an id is passed. The id is accepted in upper or lower case.
+
+**Paging.** `next` is a token for the next page, or `null` on the last one. To get the next page, send the same request again with `"next": "<the value>"` added. `total` is Spotify's count of matches, or `null`. Spotify serves no results beyond the first 1000.
+
+**Limit.** Since February 2026 Spotify caps a search page at 10 results for apps in development mode, which is what the app behind a Home Assistant Spotify setup normally is. That is why the default is 10. A larger `limit` is passed on as it is, and Spotify may answer it with an error (`service_error`).
+
 ### sonos_music/browse
 
 Request (`item_id` defaults to `root`; `limit` and `next_href` as in search):
@@ -255,10 +329,11 @@ Failed commands use Home Assistant's standard error reply, `{"success": false, "
 
 | Code | Meaning |
 |---|---|
-| `not_found` | No Sonos Music entry with that `entry_id`. |
-| `not_loaded` | The entry exists but is not loaded. |
-| `auth_failed` | SoundCloud refused the stored login. A reauthentication flow has been started; sign in again. |
-| `service_error` | SoundCloud returned an error, was rate limited, timed out, or sent something unreadable. |
+| `not_found` | No Sonos Music entry with that `entry_id`. For `spotify_search`: the Spotify integration is not set up, or has no entry with that `spotify_entry_id`. |
+| `not_loaded` | The entry exists but is not loaded (for `spotify_search`: the Spotify entry). |
+| `multiple_entries` | `spotify_search` only: more than one Spotify entry is loaded and no `spotify_entry_id` was given. |
+| `auth_failed` | SoundCloud refused the stored login. A reauthentication flow has been started; sign in again. For `spotify_search`: Spotify refused the Spotify integration's login; repair it there (no flow is started). |
+| `service_error` | SoundCloud (or, for `spotify_search`, Spotify) returned an error, was rate limited, timed out, or sent something unreadable. Also a `next` token of `spotify_search` that is not one it gave out. |
 | `invalid_item` | `item_id` is not one this command accepts, or `next_href` is not a SoundCloud API link. |
 | `not_playable` | The track, or every track of the playlist, cannot be played in full by this account. |
 | `player_not_found` | `entity_id` is not a Sonos media player. |
@@ -269,7 +344,7 @@ Failed commands use Home Assistant's standard error reply, `{"success": false, "
 
 - **Go+ catalog.** Tracks the API reports as preview-only for the signed-in account (typically the Go+ catalog) show up with `can_play: false` and are not sent to the speaker. The same goes for recommendations built on that catalog.
 - **No recommendations.** Stations, "related tracks", charts and the home feed are not part of this integration.
-- **SoundCloud only.** The address and metadata formats are SoundCloud's. Other Sonos music services are not supported.
+- **Playback is SoundCloud only.** The address and metadata formats are SoundCloud's. `sonos_music/play` plays nothing else. Spotify is search only: its results are played by Home Assistant's Sonos and Spotify integrations.
 - **Rate limits.** SoundCloud limits API apps (see [its documentation](https://developers.soundcloud.com/docs/api/rate-limits)). Playing a track costs one API request; playing a playlist costs one per 200 tracks, plus one for its entry in the recently played list. A SoundCloud track started outside this integration costs one when it is added to that list.
 - **Large playlists** are cut off at 200 tracks, and adding that many takes a while because each track is a separate request to the speaker.
 
@@ -287,6 +362,7 @@ Covered by unit tests with a mocked speaker and a mocked SoundCloud API, but not
 - Browsing a followed user who has only reposts and playlists: a `Playlists` folder that opens.
 - Recently played: after a few tracks and a playlist played from the card, the list in the right order after a Home Assistant restart; a playlist that stays one entry while the speaker works through its tracks; and whether a track started from the Sonos app shows up (that depends on the address the Sonos integration reports in `media_content_id` for it).
 - Whether a track the API calls `playable` always plays through the Sonos-linked account, and the other way around.
+- Spotify search (`sonos_music/spotify_search`) against the real Spotify integration: a track, a playlist, an album and an artist found; a track and a whole playlist played on a Sonos player with `media_player.play_media`; a playlist, album and artist result opened with the media browser; the second page with `next`; and what Spotify answers to a `limit` above 10.
 
 ## Diagnostics
 
