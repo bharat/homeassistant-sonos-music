@@ -1,6 +1,6 @@
 # Architecture
 
-Sonos Music is an authenticated WebSocket front with two back ends: SoundCloud's public API for finding music, and a Sonos speaker for playing it.
+Sonos Music is an authenticated WebSocket front with two back ends: SoundCloud's public API for finding music, and a Sonos speaker for playing it. A separate command searches Spotify through Home Assistant's own Spotify integration; see the design decisions below.
 
 ## Why two back ends
 
@@ -19,7 +19,8 @@ So search and library moved to SoundCloud's own API with the user's own sign-in,
 - **Metadata** (`metadata.py`): pure functions that build the playback URI and DIDL for a track.
 - **Speaker client** (`client.py`): every blocking soco call: connecting, reading favorites, enqueueing.
 - **Player lookup** (`player.py`): maps a `media_player` entity to a soco speaker.
-- **WebSocket commands** (`websocket.py`): `sonos_music/info`, `search`, `browse`, `play`.
+- **WebSocket commands** (`websocket.py`): `sonos_music/info`, `search`, `spotify_search`, `browse`, `play`.
+- **Spotify search** (`spotify.py`): one search request through the client of Home Assistant's Spotify integration, mapped to that integration's media browser ids. Independent of everything else here.
 - **Recently played** (`history.py`): the play history of an entry in a `Store`, and the listener that records SoundCloud tracks seen playing on Sonos media players.
 - **Diagnostics** (`diagnostics.py`): entry details with tokens redacted.
 
@@ -40,6 +41,11 @@ Sonos media player state (playing, media_content_id with sid=160) --> history.py
         api.py: the track, once --> top of recently played (Store)
 
 card --sonos_music/browse(recent)--> websocket.py --> history.py (no SoundCloud call)
+
+card --sonos_music/spotify_search--> websocket.py --> spotify.py
+        the loaded Spotify config entry --> its client --HTTPS--> api.spotify.com/v1/search
+card <--items (id spotify://<entry>/spotify:track:<id>, type spotify://track, ...)
+card --media_player.play_media / browse_media--> Home Assistant's Sonos and Spotify integrations
 ```
 
 SoundCloud is reached over the internet with the user's token. The speaker is reached on the LAN. The speaker fetches the audio itself, through the SoundCloud account linked in the Sonos app; Home Assistant never proxies it and the user's API token never reaches the speaker.
@@ -99,6 +105,14 @@ DIDL: <DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/"
 
 **Tracks seen on a speaker are recorded too, with three guards.** A listener on `media_player` states records a SoundCloud track (`sid=160` and a `soundcloud:tracks:<id>` reference in `media_content_id`) when a media player of the Sonos integration is playing it. All Sonos media players are watched, not one: an entry stores a speaker's address for discovery but no entity, the account link is the household's, and `play` accepts any of them. The guards: a track is acted on only when it differs from the last one seen on that entity (position updates and pause and resume change nothing); a track already at the top is skipped (the card just played it, or another member of the group reported it first); and the tracks this integration queued as part of a playlist are skipped, so the playlist stays one entry while the speaker works through it. That last set is in memory only (the newest 1000 track ids), so after a restart the rest of a playlist still in the queue is recorded track by track. A seen track is looked up at SoundCloud once to get the same item shape; without an answer, the title, artist and duration from the media player's state are stored and the artwork is left out (the state's picture is a signed, short-lived Home Assistant URL).
 
+**Spotify search borrows the Spotify integration's client.** A card wanted to search Spotify the way it searches SoundCloud, and Home Assistant's Spotify integration has no search, in its media browser or its services. It does hold an authenticated client per config entry, so `spotify_search` uses that one instead of a second Spotify login: no application credentials, no token and no new requirement in this integration, and the access token never leaves the Spotify integration's client. The entry is the one named in the request or the only loaded one. The command is independent of the Sonos Music entries and takes no `entry_id`.
+
+**Spotify results are named for the Spotify media browser.** An item's `id` and `type` are what the Spotify integration gives the same item when it is browsed (`spotify://<entry id>/spotify:track:<id>`, `spotify://track`), built the same way (yarl, which puts the entry id in lower case; the Spotify integration looks the entry up in either case). A card therefore plays a result with `media_player.play_media` and opens one with the media browser, through code it already has, and this integration does not play Spotify.
+
+**The reliance on Spotify internals is one function.** `_async_spotify_get` reads `entry.runtime_data.coordinator.client` (the place the Spotify integration's own media browser takes the client from) and calls the client's `_get`, a private method of the `spotifyaio` library that refreshes the token and returns the response text. The library's public `search` was not enough: it has no offset, so no second page, and its result models drop a track's album and an artist's images, so no artwork. Nothing is imported from either package, so the integration loads without Spotify. If the client is not where it is expected the command fails with a message that says so. Whatever the client raises becomes `service_error` (its exception classes cannot be named without importing the library), and Spotify's error answers, which the client returns like any other text, are read from the JSON (401 is `auth_failed`).
+
+**The Spotify paging token is an offset.** `next` is the offset of the following page as a string, not Spotify's `next` link, so nothing from the frontend is ever used as a URL. It is given out only while Spotify says there is more and the offset stays within the 1000 results Spotify serves.
+
 **Options are read on every use.** There is no reload on options change. An update listener would also fire on every token refresh (the token is entry data) and reload the entry about once an hour.
 
 **Speaker lookup prefers the Sonos integration's own object.** The Sonos integration keeps a map from entity unique id to speaker in its config entry's runtime data. That is internal, so `player.py` reads it defensively and falls back to the IP address in the device's configuration URL.
@@ -110,6 +124,7 @@ DIDL: <DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/"
 ## Not included
 
 - Entities, services, or any UI beyond the config flow.
+- Playing Spotify, or browsing it. Results of `spotify_search` are played and opened by Home Assistant's Sonos and Spotify integrations.
 - Stations, recommendations, charts, the feed.
 - Writing to SoundCloud (likes, playlists).
 - Total result counts (the API gives none).
